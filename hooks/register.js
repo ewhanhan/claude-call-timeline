@@ -1,4 +1,52 @@
 import { atom, read as read$1, update } from "claude-code";
+// src/pane-keys.ts
+/** The id of the pane. */
+const PANE = "call-timeline";
+/** The key of the filter above the calls. */
+const FILTER = "filter";
+/**
+* The key of a call's button, which is another one while the call is expanded.
+* Claude Code moves the focus to a key once it is drawn, so a key that is new makes
+* it wait for the new list.
+*/
+const callKey = (id, isExpanded) => `${isExpanded ? "expanded" : "call"}-${id}`;
+/** The key of the button that opens another conversation. Only one call has it. */
+const CONVERSATION = "conversation";
+/** The key of all that the list has for a call. It changes for the same reason. */
+const entryKey = (id, isExpanded) => `${isExpanded ? "expanded-entry" : "entry"}-${id}`;
+// src/batch.ts
+const applyAll = (changes, value) => {
+	let changed = value;
+	for (const change of changes) changed = change(changed);
+	return changed;
+};
+/**
+* Makes a function that changes a value which many hooks change at the same time. The
+* changes that come while a write is under way are made together, in the next write.
+* Like `update`, that function resolves to the value once it has the change.
+*
+* With `update` alone, a hook whose write comes second tries again. The more hooks
+* write, the more often they all try, until `update` gives up and throws.
+*/
+const createBatch = () => {
+	let waiting = [];
+	let next = null;
+	let current = Promise.resolve();
+	const writeWaiting = async (write) => {
+		await Promise.allSettled([current]);
+		const changes = waiting;
+		waiting = [];
+		next = null;
+		const written = write((value) => applyAll(changes, value));
+		current = written;
+		return await written;
+	};
+	return async (change, write) => {
+		waiting.push(change);
+		next ??= writeWaiting(write);
+		return await next;
+	};
+};
 // src/calls.ts
 const MAX_CALLS = 200;
 const MAX_SAVED_LENGTH = 9e4;
@@ -65,49 +113,36 @@ const measure = ({ phase }, now) => {
 	if (phase.kind === "waiting") return 0;
 	return phase.ms ?? (phase.kind === "running" ? now - phase.since : 0);
 };
-// src/pane-keys.ts
-/** The id of the pane. */
-const PANE = "call-timeline";
+// src/flights.ts
+/** Finds the flight of a call. Null when the mod doesn't wait for that call. */
+const findFlight = (flights, id) => flights.find((flight) => flight.id === id) ?? null;
+/** Adds a call that the mod waits for from now on. */
+const addFlight = (flights, call) => [...flights, {
+	...call,
+	earlierFiles: null,
+	isRunningCommand: false
+}];
+/** Removes a call that is over. */
+const endFlight = (flights, id) => flights.filter((flight) => flight.id !== id);
 /**
-* The key of a call's button, which is another one while the call is expanded.
-* Claude Code moves the focus to a key once it is drawn, so a key that is new makes
-* it wait for the new list.
+* Removes the calls that Claude, or a subagent, still has when its turn ends. The hook
+* that waited for such a call was cut off, by turning the mod off for example.
 */
-const callKey = (id, isExpanded) => `${isExpanded ? "expanded" : "call"}-${id}`;
-/** The key of all that the list has for a call. It changes for the same reason. */
-const entryKey = (id, isExpanded) => `${isExpanded ? "expanded-entry" : "entry"}-${id}`;
-// src/batch.ts
-const applyAll = (changes, value) => {
-	let changed = value;
-	for (const change of changes) changed = change(changed);
-	return changed;
-};
+const endTurn = (flights, agentId) => flights.filter((flight) => flight.agentId !== agentId);
 /**
-* Makes a function that changes a value which many hooks change at the same time. The
-* changes that come while a write is under way are made together, in the next write.
-* Like `update`, that function resolves to the value once it has the change.
-*
-* With `update` alone, a hook whose write comes second tries again. The more hooks
-* write, the more often they all try, until `update` gives up and throws.
+* Starts a command, with the output files that are there already. When commands run at
+* the same time, a new file could be from any of them, so none of them keeps its list.
 */
-const createBatch = () => {
-	let waiting = [];
-	let next = null;
-	let current = Promise.resolve();
-	const writeWaiting = async (write) => {
-		await Promise.allSettled([current]);
-		const changes = waiting;
-		waiting = [];
-		next = null;
-		const written = write((value) => applyAll(changes, value));
-		current = written;
-		return await written;
-	};
-	return async (change, write) => {
-		waiting.push(change);
-		next ??= writeWaiting(write);
-		return await next;
-	};
+const startCommand = (flights, id, files) => {
+	const earlierFiles = !flights.some(({ isRunningCommand }) => isRunningCommand) ? files : null;
+	return flights.map((flight) => flight.id === id ? {
+		...flight,
+		earlierFiles,
+		isRunningCommand: true
+	} : {
+		...flight,
+		earlierFiles: null
+	});
 };
 // src/state.ts
 /** Names the calls that the mod waits for, for a hook on a change to them. */
@@ -142,6 +177,21 @@ const openedId = atom({
 	key: "openedId",
 	plugin: "call-timeline"
 }, null);
+/**
+* Reads the list: all calls, and those that the filter shows. What draws them and what
+* goes to the newest both read them here, because they have to agree on which one that
+* is.
+*/
+const readCalls = async ($) => {
+	const running = await read$1($, flights);
+	const recorded = await read$1($, calls);
+	const { test } = FILTERS[await read$1($, filter)];
+	const all = stopOrphans(recorded, (id) => findFlight(running, id) !== null);
+	return {
+		all,
+		shown: all.filter(test)
+	};
+};
 // src/follow.ts
 const MOVES_INSTEAD_OF_SCROLLS = /* @__PURE__ */ new Map([["pane:scrollDown", "abovePrompt:next"], ["pane:scrollUp", "abovePrompt:previous"]]);
 /** Moves the pane, or the conversation. Tells whether that was possible. */
@@ -160,8 +210,8 @@ const scrollToEnd = async ($) => {
 	}));
 };
 const findNewest = async ($) => {
-	const { test } = FILTERS[await read$1($, filter)];
-	const id = (await read$1($, calls)).findLast(test)?.id ?? null;
+	const { shown } = await readCalls($);
+	const id = shown.at(-1)?.id ?? null;
 	return {
 		id,
 		isExpanded: id === await read$1($, openedId)
@@ -172,17 +222,23 @@ const goToEnd = async ($, place) => {
 	place.isAtEnd = true;
 	await scrollToEnd($);
 };
+/** Shows other calls, from the newest of them on. */
+const chooseFilter = async ($, place, chosen) => {
+	await update($, filter, () => chosen);
+	await goToEnd($, place);
+};
 /**
-* Goes to a call that was just expanded or collapsed, and puts the focus on it again.
-* Claude Code keeps the focus at its place in the list, and that changes when an
+* Expands a call, or collapses it. Then it goes to that call, and puts the focus on it
+* again. Claude Code keeps the focus at its place in the list, and that changes when an
 * expanded call above it collapses.
 */
-const goToToggled = async ($, { isAtEnd }, { id, isExpanded }) => {
+const toggleCall = async ($, place, id) => {
+	const isExpanded = await update($, openedId, (current) => current === id ? null : id) === id;
 	if (isExpanded) await hasMoved($.ui.scroll({
 		in: PANE,
 		to: { key: entryKey(id, isExpanded) }
 	}));
-	else if (isAtEnd) await scrollToEnd($);
+	else if (place.isAtEnd) await scrollToEnd($);
 	await hasMoved($.ui.focus({
 		key: callKey(id, isExpanded),
 		requestId: PANE
@@ -196,7 +252,8 @@ const goToToggled = async ($, { isAtEnd }, { id, isExpanded }) => {
 *
 * Claude Code puts the focus on the newest call when the pane opens, after it was
 * scrolled to the end. That stops it from following, so each move of the focus to
-* the newest call makes it follow again.
+* the newest call makes it follow again. The filter is no place in the list, so a move
+* there changes nothing.
 */
 const followNewest = (on, place) => {
 	on("ui.scroll", { requestId: PANE }, async ($, e, next) => {
@@ -209,7 +266,7 @@ const followNewest = (on, place) => {
 	});
 	on("ui.focus", { requestId: PANE }, async ($, e, next) => {
 		const moved = await next(e);
-		if (e.element !== void 0) {
+		if (e.element !== void 0 && e.element !== "filter") {
 			const { id, isExpanded } = await findNewest($);
 			place.isAtEnd = id !== null && e.element === callKey(id, isExpanded);
 			await hasMoved($.ui.scroll({
@@ -234,8 +291,8 @@ const followNewest = (on, place) => {
 // src/layout.ts
 /**
 * The ways to list the calls, by the names that `/config` and `/timeline` take. To add
-* one, add it here and in `plugin.json`, and in `pane-list.tsx` the component that
-* shows a call in it.
+* one, add it here and in `plugin.json`, in `terminal-pane.tsx` the component that shows
+* a call in it in a terminal, and in `app-call.tsx` how it looks in the apps.
 */
 const LAYOUTS = ["cards", "rows"];
 const MIN_CARDS = 2;
@@ -5603,6 +5660,14 @@ function object(shape, params) {
 	};
 	return new ZodObject(def);
 }
+function looseObject(shape, params) {
+	return new ZodObject({
+		type: "object",
+		shape,
+		catchall: unknown(),
+		...normalizeParams(params)
+	});
+}
 const ZodUnion = /*@__PURE__*/ $constructor("ZodUnion", (inst, def) => {
 	$ZodUnion.init(inst, def);
 	ZodType.init(inst, def);
@@ -5994,39 +6059,26 @@ const openTimeline = (on, { opensUnasked, place }) => {
 		return await next(e);
 	});
 };
-// src/flights.ts
-/** Finds the flight of a call. Null when the mod doesn't wait for that call. */
-const findFlight = (flights, id) => flights.find((flight) => flight.id === id) ?? null;
-/** Adds a call that the mod waits for from now on. */
-const addFlight = (flights, call) => [...flights, {
-	...call,
-	earlierFiles: null,
-	isRunningCommand: false
-}];
-/** Removes a call that is over. */
-const endFlight = (flights, id) => flights.filter((flight) => flight.id !== id);
+// src/file-end.ts
+const MAX_BYTES = 16384;
+const dropFirstLine = (text) => text.slice(text.indexOf("\n") + 1);
 /**
-* Removes the calls that Claude, or a subagent, still has when its turn ends. The hook
-* that waited for such a call was cut off, by turning the mod off for example.
+* Reads the last lines of a file, which can be too large to read whole. Then the first
+* line is left out, because only its end was read.
 */
-const endTurn = (flights, agentId) => flights.filter((flight) => flight.agentId !== agentId);
-/**
-* Starts a command, with the output files that are there already. When commands run at
-* the same time, a new file could be from any of them, so none of them keeps its list.
-*/
-const startCommand = (flights, id, files) => {
-	const earlierFiles = !flights.some(({ isRunningCommand }) => isRunningCommand) ? files : null;
-	return flights.map((flight) => flight.id === id ? {
-		...flight,
-		earlierFiles,
-		isRunningCommand: true
-	} : {
-		...flight,
-		earlierFiles: null
+const readFileEnd = async ($, path) => {
+	const { size } = await $.fs.stat(path);
+	const isWhole = size <= MAX_BYTES;
+	const text = await $.fs.read(path, {
+		length: MAX_BYTES,
+		offset: Math.max(0, size - MAX_BYTES)
 	});
+	return {
+		isWhole,
+		text: isWhole ? text : dropFirstLine(text)
+	};
 };
 // src/live-output.ts
-const TAIL_BYTES = 16384;
 const SHELLS = /* @__PURE__ */ new Set([
 	"Bash",
 	"Monitor",
@@ -6047,15 +6099,12 @@ const listOutputs = async ($) => {
 	const session = await $.session.id();
 	const folders = (await listFolderIfAny($, temporary)).filter(({ name }) => name.startsWith("claude-")).map(({ name }) => `${temporary}/${name}/${project}/${session}/tasks`);
 	return (await Promise.all(folders.map(async (folder) => {
-		return (await listFolderIfAny($, folder)).filter(({ kind, name }) => kind === "file" && name.endsWith(".output")).map(({ name, size }) => ({
-			path: `${folder}/${name}`,
-			size
-		}));
+		return (await listFolderIfAny($, folder)).filter(({ kind, name }) => kind === "file" && name.endsWith(".output")).map(({ name }) => `${folder}/${name}`);
 	}))).flat();
 };
 /** Prepares to find the output of a command. Wait for it before the command starts. */
 const watchCommand = async ($, id) => {
-	const files = (await listOutputs($)).map(({ path }) => path);
+	const files = await listOutputs($);
 	await changeFlights($, (all) => startCommand(all, id, files));
 };
 /**
@@ -6071,11 +6120,8 @@ const watchCommand = async ($, id) => {
 */
 const readLiveOutput = async ($, earlierFiles) => {
 	if (earlierFiles === null) return null;
-	const [file, ...others] = (await listOutputs($)).filter(({ path }) => !earlierFiles.includes(path));
-	return file === void 0 || others.length > 0 ? null : await $.fs.read(file.path, {
-		length: TAIL_BYTES,
-		offset: Math.max(0, file.size - TAIL_BYTES)
-	});
+	const [file, ...others] = (await listOutputs($)).filter((path) => !earlierFiles.includes(path));
+	return file === void 0 || others.length > 0 ? null : await readFileEnd($, file);
 };
 // src/text.ts
 const ESCAPES = /\u001B(?:\[[\d:;<=>?]*[ -/]*[@-~]|[P\]X^_][^\u0007\u001B]*(?:\u0007|\u001B\\)|[ -/]+[0-~]|.)/gu;
@@ -6086,22 +6132,42 @@ const dropOverwritten = (line) => line.split("\r").findLast((written) => written
 * line that a progress bar wrote over again and again, the last version stays.
 */
 const toPlain = (text) => text.replaceAll(ESCAPES, "").replaceAll(CONTROLS, "").split("\n").map(dropOverwritten).join("\n");
-/** Fits a text on one line of at most that many characters. */
-const toOneLine = (text, maxLength) => toPlain(text).replaceAll(/\s+/gu, " ").trim().slice(0, maxLength);
+/** Writes a text on one line. */
+const toOneLine = (text) => toPlain(text).replaceAll(/\s+/gu, " ").trim();
+const characters = new Intl.Segmenter("en", { granularity: "grapheme" });
+const findCharacter = (text, index) => {
+	const character = characters.segment(text).containing(index);
+	const start = character?.index ?? index;
+	return {
+		end: start + (character?.segment.length ?? 0),
+		start
+	};
+};
+/**
+* Cuts the end off a text that is longer than `maxLength`, and marks the cut. An emoji
+* can be many characters long, and stays whole or goes.
+*/
+const shortenEnd = (text, maxLength) => text.length > maxLength ? `${text.slice(0, findCharacter(text, maxLength - 1).start)}…` : text;
+/** Cuts off the start instead, for a text whose end says the most, as in a path. */
+const shortenStart = (text, maxLength) => text.length > maxLength ? `…${text.slice(findCharacter(text, text.length - maxLength).end)}` : text;
+/** Keeps a few words on the same line, wherever the text around them breaks. */
+const keepTogether = (words) => words.replaceAll(" ", "\xA0");
 /** Splits a text into lines. The line break at its end doesn't start another. */
 const toLines = (text) => text === "" ? [] : text.replace(/\n$/u, "").split("\n");
+/** Writes a number so that it can be read, as in `1,284` and `1.5`. */
+const writeNumber = (amount) => amount.toLocaleString("en-US", { maximumFractionDigits: 1 });
 /** Counts things in words, as in `1 line` and `2 lines`. */
-const count = (amount, noun) => `${amount.toLocaleString("en-US")} ${noun}${amount === 1 ? "" : "s"}`;
+const count = (amount, noun) => `${writeNumber(amount)} ${noun}${amount === 1 ? "" : "s"}`;
 // src/blocks.ts
 const MAX_LENGTH$1 = 3e4;
 const MAX_LINES = 250;
-const MAX_LINE_LENGTH = 400;
+const MAX_LINE_LENGTH$1 = 400;
 const MAX_PARAGRAPH_LENGTH = 4e3;
 const takeFitting = (lines, maxLineLength) => {
 	const fitting = [];
 	let length = 0;
 	for (const line of lines.slice(0, MAX_LINES)) {
-		const short = line.length > maxLineLength ? `${line.slice(0, maxLineLength)}…` : line;
+		const short = shortenEnd(line, maxLineLength);
 		length += short.length;
 		if (length > MAX_LENGTH$1) break;
 		fitting.push(short);
@@ -6121,21 +6187,18 @@ const noteHidden = (hidden, noun) => hidden > 0 ? [note(`… ${count(hidden, nou
 */
 const code = (text, hints) => {
 	const lines = toLines(toPlain(text));
-	const shown = takeFitting(lines, MAX_LINE_LENGTH);
+	const shown = takeFitting(lines, MAX_LINE_LENGTH$1);
 	return [{
 		...hints,
 		kind: "code",
 		source: shown.join("\n")
 	}, ...noteHidden(lines.length - shown.length, "more line")];
 };
-/**
-* What a command printed, or `none` when that is nothing. The end matters most, so the
-* start is cut off.
-*/
-const output = (text, none = "No output") => {
+/** What a command printed. The end matters most, so the start is cut off. */
+const output = (text, { isWhole = true, none = "No output" } = {}) => {
 	const lines = toLines(toPlain(text).trim());
-	const shown = takeFitting(lines.toReversed(), MAX_LINE_LENGTH).toReversed();
-	return shown.length === 0 ? [note(none)] : [...noteHidden(lines.length - shown.length, "earlier line"), {
+	const shown = takeFitting(lines.toReversed(), MAX_LINE_LENGTH$1).toReversed();
+	return shown.length === 0 ? [note(none)] : [...isWhole ? noteHidden(lines.length - shown.length, "earlier line") : [note("… earlier output")], {
 		kind: "output",
 		text: shown.join("\n")
 	}];
@@ -6160,7 +6223,7 @@ const cleanChange = (line) => `${line.slice(0, 1)}${toPlain(line.slice(1))}`;
 */
 const diff = (path, hunks) => {
 	const changes = hunks.flatMap(({ lines }) => lines.map(cleanChange));
-	const shown = takeFitting(changes, MAX_LINE_LENGTH);
+	const shown = takeFitting(changes, MAX_LINE_LENGTH$1);
 	let start = 0;
 	return [{
 		kind: "diff",
@@ -6175,16 +6238,6 @@ const diff = (path, hunks) => {
 		path
 	}, ...noteHidden(changes.length - shown.length, "more line")];
 };
-// src/file-url.ts
-const MAX_LENGTH = 2048;
-/**
-* The address of a file, for a link that opens it. Null when there is none that Claude
-* Code can draw: it takes no longer ones, and a relative path doesn't say from where.
-*/
-const toFileUrl = (path) => {
-	const url = `file://${path.toWellFormed().split("/").map((name) => encodeURIComponent(name)).join("/")}`;
-	return path.startsWith("/") && url.length <= MAX_LENGTH ? url : null;
-};
 // src/tool.ts
 const PATHS = [
 	"file_path",
@@ -6195,38 +6248,61 @@ const TEXTS = [
 	"command",
 	"pattern",
 	"query",
+	"jql",
+	"cql",
 	"url",
+	"title",
+	"subject",
+	"name",
+	"summary",
 	"description",
 	"skill",
+	"message",
+	"body",
 	"prompt"
 ];
+const SECRET_NAME = /^value$|pass(?:code|phrase|wd|word)|secret|token|credential|api[_-]?key/iu;
+const UUID = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/iu;
 const textsSchema = record(string(), string().optional().catch(void 0)).catch({});
 const structureSchema = union([array(json()), record(string(), json())]);
+/** Claude Code puts tags around the error of a call that is a mistake. */
+const removeErrorTags = (text) => text.replaceAll(/<\/?tool_use_error>/gu, "");
 const explainText = (text) => {
 	try {
 		const structure = structureSchema.parse(JSON.parse(text));
 		return code(JSON.stringify(structure, null, 2), { language: "json" });
 	} catch {
-		return output(text);
+		return output(text, { none: "The result has no text" });
 	}
 };
+const explainAnswer = ({ isError, text }) => explainText(isError ? removeErrorTags(text) : text);
 /**
 * Any tool that has no entry of its own in `tools.ts`, such as those of MCP
 * servers. Many of these answer in JSON.
+*
+* Such a call is about the text whose name is the first in `TEXTS`. Else it is about its
+* first text, which mostly says what the call works on, such as `ENG-123`. A UUID
+* tells people nothing, so any other text comes before it.
+*
+* The row of a call is always in view, so it never shows what may be a password, such as
+* the `value` that a browser fills in.
 */
 const anyTool = {
-	explain: ({ answer, input }) => [...code(JSON.stringify(input, null, 2), { language: "json" }), ...answer === null ? [] : explainText(answer.text)],
+	explain: ({ answer, input }) => [...code(JSON.stringify(input, null, 2), { language: "json" }), ...answer === null ? [] : explainAnswer(answer)],
 	readNote: () => "",
 	readSubject: ({ input }) => {
-		const texts = textsSchema.parse(input);
-		const find = (names) => names.map((name) => texts[name]).find((text) => text !== void 0);
+		const texts = new Map(Object.entries(textsSchema.parse(input)).flatMap(([name, text = ""]) => text.trim() === "" || SECRET_NAME.test(name) ? [] : [[name, text]]));
+		const find = (names) => names.flatMap((name) => texts.get(name) ?? []).at(0);
 		const path = find(PATHS);
-		return path === void 0 ? {
-			kind: "text",
-			text: find([...TEXTS, ...Object.keys(texts)]) ?? ""
-		} : {
+		if (path !== void 0) return {
 			kind: "path",
 			text: path
+		};
+		const all = [...texts.values()];
+		const readable = all.find((text) => !UUID.test(text));
+		return {
+			kind: "text",
+			text: find(TEXTS) ?? readable ?? all[0] ?? ""
 		};
 	}
 };
@@ -6235,13 +6311,14 @@ const anyTool = {
 * doesn't look like that is shown as `anyTool` shows it.
 */
 const defineTool = (spec) => {
+	const explainWithoutResult = (answer, input) => answer.isError || spec.answeredInText === void 0 ? explainAnswer(answer) : spec.answeredInText(answer.text, input);
 	const readResult = ({ answer }) => answer === null || answer.isError ? void 0 : spec.result.safeParse(answer.result).data;
 	return {
 		explain: (use) => {
 			const { data: input } = spec.input.safeParse(use.input);
 			const result = readResult(use);
 			if (input === void 0) return anyTool.explain(use);
-			return result === void 0 ? [...spec.asked(input), ...use.answer === null ? [] : explainText(use.answer.text)] : spec.answered(result, input);
+			return result === void 0 ? [...spec.asked(input), ...use.answer === null ? [] : explainWithoutResult(use.answer, input)] : spec.answered(result, input);
 		},
 		readNote: (use) => {
 			const result = readResult(use);
@@ -6253,12 +6330,105 @@ const defineTool = (spec) => {
 		}
 	};
 };
-// src/tools.ts
-const MAX_PATH_LENGTH = 4096;
-const PNG_HEADER = "iVBORw0KGgoAAAANSUhEUg";
+// src/file-url.ts
+const MAX_LENGTH = 2048;
+/**
+* The address of a file, for a link that opens it. Null when there is none that Claude
+* Code can draw: it takes no longer ones, and a relative path doesn't say from where.
+*/
+const toFileUrl = (path) => {
+	const url = `file://${path.toWellFormed().split("/").map((name) => encodeURIComponent(name)).join("/")}`;
+	return path.startsWith("/") && url.length <= MAX_LENGTH ? url : null;
+};
+// src/notebook.ts
+const CELL_BREAK = /\n(?=<cell id=")/u;
+const CELL_START = /^<cell id="[^"]*">(?:<cell_type>\w+<\/cell_type>)?(?:<language>[^<]*<\/language>)?/u;
+const CELL_END = /<\/cell id="[^"]*">\s*/u;
+const LANGUAGE = /^<cell id="[^"]*"><language>(?<name>[^<]*)<\/language>/mu;
+/**
+* Reads the cells of a notebook from the text that Claude gets of it, where each is
+* between tags and what it printed comes after it. Only that text is always there:
+* behind an app, Claude Code empties the cells of a saved result. It names the language
+* unless that is Python.
+*/
+const readCells = (text) => ({
+	language: LANGUAGE.exec(text)?.groups?.["name"] ?? "python",
+	source: text.split(CELL_BREAK).map((cell) => cell.replace(CELL_START, "").replace(CELL_END, "\n\n").trimEnd()).filter((cell) => cell !== "").join("\n\n")
+});
+// src/paths.ts
+/** Splits a path into the folder, with the slash at its end, and the name in it. */
+const splitPath = (path) => {
+	const nameStart = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\")) + 1;
+	return {
+		folder: path.slice(0, nameStart),
+		name: path.slice(nameStart)
+	};
+};
+const useSlashes = (path) => path.replaceAll("\\", "/");
+/** Leaves out the folder of the project, when the path is in it. */
+const removeRoot = (path, root) => useSlashes(path).startsWith(`${useSlashes(root)}/`) ? path.slice(root.length + 1) : path;
+// src/pictures.ts
+const KB = 1024;
+const PNG_START = /^iVBORw0KGgoAAAANSUhEUg[\dA-Za-z+/]{10}/u;
+const WIDTH_BYTE = 16;
+const HEIGHT_BYTE = 20;
+const PRINTED = /^data:image\/(?<type>[a-z]+)/iu;
 /** The largest PNG file that Claude Code draws. */
-const MAX_PNG_BYTES = 2097152;
-const MAX_DRAWN_PNG_LENGTH = Math.floor(MAX_PNG_BYTES * 4 / 3);
+const MAX_PNG_BYTES = 2 * KB * KB;
+const writeBytes = (bytes) => {
+	const size = Math.ceil(bytes / KB);
+	return size < KB ? `${writeNumber(size)} KB` : `${writeNumber(size / KB)} MB`;
+};
+/**
+* A picture. Terminals draw only PNG, so others are described in words. So is one that
+* isn't what it says it is, because one bad picture keeps the whole pane from being drawn.
+*/
+const picture = ({ base64, bytes, href, name, size }) => {
+	const facts = [...size === null ? [] : [`${size.width}×${size.height}`], writeBytes(bytes)].join(" · ");
+	const drawing = size === null || !PNG_START.test(base64) || base64.length > 2796202 ? null : {
+		...size,
+		alt: name,
+		png: base64
+	};
+	return {
+		drawing,
+		href,
+		caption: drawing === null ? `${name} · ${facts}` : facts,
+		kind: "image"
+	};
+};
+const readPngSize = (base64) => {
+	const [start] = PNG_START.exec(base64) ?? [];
+	if (start === void 0) return null;
+	const bytes = Uint8Array.from(atob(start), (byte) => byte.codePointAt(0) ?? 0);
+	const header = new DataView(bytes.buffer);
+	const height = header.getUint32(HEIGHT_BYTE);
+	const width = header.getUint32(WIDTH_BYTE);
+	return height === 0 || width === 0 ? null : {
+		height,
+		width
+	};
+};
+/**
+* Reads a picture that a command printed, which is a data URL. Null when it isn't one.
+*
+* Claude Code makes a large picture smaller before Claude gets it, and then this is
+* about the smaller one.
+*/
+const readPrinted = (text) => {
+	const [start = "", base64 = ""] = text.trim().split(",", 2);
+	const type = PRINTED.exec(start)?.groups?.["type"];
+	return type === void 0 || !start.endsWith(";base64") || base64 === "" ? null : picture({
+		base64,
+		bytes: base64.length * 3 / 4,
+		href: null,
+		name: `${type.toUpperCase()} picture`,
+		size: readPngSize(base64)
+	});
+};
+// src/tools.ts
+const MAX_LINE_LENGTH = 4096;
+const NOTEBOOK = /\.ipynb$/iu;
 const toPath = (text) => ({
 	kind: "path",
 	text
@@ -6267,7 +6437,7 @@ const toText = (text) => ({
 	kind: "text",
 	text
 });
-const toLine = (text) => toOneLine(text, MAX_PATH_LENGTH);
+const toLine = (text) => shortenEnd(toOneLine(text), MAX_LINE_LENGTH);
 const lineSchema = string().transform(toLine);
 const hunksSchema = array(object({
 	lines: array(string()),
@@ -6276,7 +6446,7 @@ const hunksSchema = array(object({
 }));
 const countChanges = (hunks) => {
 	const lines = hunks.flatMap((hunk) => hunk.lines);
-	const countSign = (sign) => lines.filter((line) => line.startsWith(sign)).length;
+	const countSign = (sign) => writeNumber(lines.filter((line) => line.startsWith(sign)).length);
 	return `+${countSign("+")} −${countSign("-")}`;
 };
 /** A picture as the result of a call has it: as a file, and as Claude got it. */
@@ -6285,24 +6455,32 @@ const imageSchema = object({
 	dimensions: object({
 		originalHeight: number(),
 		originalWidth: number()
-	}).optional(),
+	}).optional().catch(void 0),
 	originalSize: number()
 });
-const explainImage = ({ base64, dimensions, originalSize }, path) => {
-	const name = toLine(path.slice(path.lastIndexOf("/") + 1));
-	const facts = [...dimensions === void 0 ? [] : [`${dimensions.originalWidth}×${dimensions.originalHeight}`], `${Math.ceil(originalSize / 1024)} KB`].join(" · ");
-	const drawing = dimensions === void 0 || !base64.startsWith(PNG_HEADER) || base64.length > MAX_DRAWN_PNG_LENGTH ? null : {
-		alt: name,
+const explainImage = ({ base64, dimensions, originalSize }, path) => picture({
+	base64,
+	bytes: originalSize,
+	href: toFileUrl(path),
+	name: toLine(splitPath(path).name),
+	size: dimensions === void 0 ? null : {
 		height: dimensions.originalHeight,
-		png: base64,
 		width: dimensions.originalWidth
-	};
-	return {
-		drawing,
-		caption: drawing === null ? `${name} · ${facts}` : facts,
-		href: toFileUrl(path),
-		kind: "image"
-	};
+	}
+});
+const linkToPicture = (path) => ({
+	caption: toLine(splitPath(path).name),
+	drawing: null,
+	href: toFileUrl(path),
+	kind: "image"
+});
+const readInText = (text, path) => {
+	if (text === "") return [linkToPicture(path)];
+	if (NOTEBOOK.test(path)) {
+		const { language, source } = readCells(text);
+		return code(source, { language });
+	}
+	return output(text);
 };
 const read = defineTool({
 	input: object({ file_path: string() }),
@@ -6319,6 +6497,7 @@ const read = defineTool({
 	subject: (input) => toPath(toLine(input.file_path)),
 	note: (result) => result.type === "text" ? count(toLines(result.file.content).length, "line") : "image",
 	asked: () => [],
+	answeredInText: (text, input) => readInText(text, input.file_path),
 	answered: (result, input) => result.type === "text" ? code(result.file.content, {
 		path: toLine(input.file_path),
 		startLine: result.file.startLine
@@ -6339,6 +6518,7 @@ const edit = defineTool({
 		note("with"),
 		...code(input.new_string, { path: input.file_path })
 	],
+	answeredInText: () => [],
 	answered: (result, input) => diff(input.file_path, result.structuredPatch)
 });
 const write = defineTool({
@@ -6352,11 +6532,12 @@ const write = defineTool({
 		type: _enum(["create", "update"])
 	}),
 	subject: (input) => toPath(input.file_path),
-	note: (result) => result.type === "create" ? `+${toLines(result.content).length}` : countChanges(result.structuredPatch),
+	note: (result) => result.type === "create" ? `+${writeNumber(toLines(result.content).length)}` : countChanges(result.structuredPatch),
 	asked: (input) => code(input.content, {
 		path: input.file_path,
 		startLine: 1
 	}),
+	answeredInText: () => [],
 	answered: (result, input) => result.type === "create" ? code(result.content, {
 		path: input.file_path,
 		startLine: 1
@@ -6374,19 +6555,30 @@ const notebookEdit = defineTool({
 	subject: (input) => toPath(input.notebook_path),
 	note: () => "",
 	asked: (input) => code(input.new_source, {}),
+	answeredInText: () => [],
 	answered: (result) => code(result.new_source, { language: result.language })
 });
+const explainPrinted = (text) => {
+	if (text === "") return [note("The command printed a picture, which can't be shown now.")];
+	const printed = readPrinted(text);
+	return printed === null ? output(text) : [printed];
+};
 const bash = defineTool({
 	input: object({ command: string() }),
 	result: object({
 		backgroundTaskId: string().optional(),
+		isImage: boolean().default(false),
+		isWhole: boolean().default(true),
 		stderr: string(),
 		stdout: string()
 	}),
 	subject: (input) => toText(input.command),
-	note: (result) => result.backgroundTaskId === void 0 ? "" : "in background",
+	note: (result) => {
+		if (result.isImage) return "image";
+		return result.backgroundTaskId === void 0 ? "" : "in background";
+	},
 	asked: (input) => code(input.command, { language: "bash" }),
-	answered: (result, input) => [...code(input.command, { language: "bash" }), ...output([result.stdout, result.stderr].filter(Boolean).join("\n"))]
+	answered: (result, input) => [...code(input.command, { language: "bash" }), ...result.isImage ? [...explainPrinted(result.stdout), ...result.stderr === "" ? [] : output(result.stderr)] : output([result.stdout, result.stderr].filter(Boolean).join("\n"), { isWhole: result.isWhole })]
 });
 const webFetch = defineTool({
 	input: object({ url: lineSchema }),
@@ -6397,6 +6589,7 @@ const webFetch = defineTool({
 	subject: (input) => toText(input.url),
 	note: (result) => `HTTP ${result.code}`,
 	asked: (input) => [note(input.url)],
+	answeredInText: (text) => prose(text),
 	answered: (result, input) => [note(input.url), ...prose(result.result)]
 });
 const webSearch = defineTool({
@@ -6409,6 +6602,14 @@ const webSearch = defineTool({
 	note: (result) => count(result.results.flat().length, "result"),
 	asked: (input) => [note(input.query)],
 	answered: (result, input) => [note(input.query), ...output(result.results.flat().map(({ title, url }) => `${title}\n${url}`).join("\n\n"))]
+});
+const toolSearch = defineTool({
+	input: object({ query: lineSchema }),
+	result: object({ matches: array(string()) }),
+	subject: (input) => toText(input.query),
+	note: () => "",
+	asked: (input) => [note(input.query)],
+	answered: (result, input) => [note(input.query), ...output(result.matches.join("\n"), { none: "No tools found" })]
 });
 const agent = defineTool({
 	input: object({
@@ -6431,6 +6632,7 @@ const TOOLS = /* @__PURE__ */ new Map([
 	["Edit", edit],
 	["NotebookEdit", notebookEdit],
 	["Read", read],
+	["ToolSearch", toolSearch],
 	["WebFetch", webFetch],
 	["WebSearch", webSearch],
 	["Write", write]
@@ -6442,18 +6644,28 @@ const TOOLS = /* @__PURE__ */ new Map([
 * Paths, addresses and searches are read as one line without terminal codes, because a
 * single control character keeps the whole pane from being drawn.
 *
-* Terminals draw only PNG, so `Read` describes other pictures in words. Every picture
-* has a link to its file, which needs the path as it came. It looks
-* at the picture itself, because one bad picture keeps the whole pane from being
-* drawn. `Write` shows a new file whole, because it has no changes. An `Agent` in
+* Every picture that `Read` found has a link to its file, which needs the path as it
+* came. `Write` shows a new file whole, because it has no changes. An `Agent` in
 * the background has no report to show: that comes later, in the conversation.
+*
+* What Claude reads of an edit only says that it worked. So when an edit has no result,
+* it shows what Claude asked for. A picture that `Read` found has no text.
 */
 const findTool = (name) => TOOLS.get(name) ?? anyTool;
-/** Shortens the name of an MCP server's tool, as in `github:create_issue`. */
-const shortenName = (name) => name.replace(/^mcp__(?<server>.+?)__/u, "$<server>:");
+/**
+* Names a tool. For one of an MCP server that is what it does, and then whose it is, as
+* in `create_issue (github)`. Where that is longer than `maxLength`, only what it does is
+* left, which can still be longer.
+*/
+const nameTool = (tool, maxLength = Number.POSITIVE_INFINITY) => {
+	const [prefix, server = "", ...rest] = tool.split("__");
+	const action = rest.join("__");
+	if (prefix !== "mcp" || server === "" || action === "") return tool;
+	const whole = `${action} (${server})`;
+	return whole.length > maxLength ? action : whole;
+};
 // src/outcome.ts
 const MAX_PROBLEM_LENGTH = 160;
-const ERROR_TAG = /<\/?tool_use_error>/gu;
 const EXIT_CODE = /^Exit code (?<code>\d+)$/mu;
 const ECHOED_COMMAND = /^[$>] /u;
 const FAILED_TEST = /^[×✖✗✘]/u;
@@ -6465,8 +6677,8 @@ const isProblem = (line) => (FAILED_TEST.test(line) || COMPLAINT.test(line)) && 
 * like it, or else the last one, where many programs say it.
 */
 const findProblem = (text) => {
-	const lines = toPlain(text.replaceAll(ERROR_TAG, "")).split("\n").map((line) => line.trim()).filter((line) => line !== "" && !EXIT_CODE.test(line) && !ECHOED_COMMAND.test(line));
-	return toOneLine(lines.find(isProblem) ?? lines.at(-1) ?? "", MAX_PROBLEM_LENGTH);
+	const lines = toPlain(removeErrorTags(text)).split("\n").map((line) => line.trim()).filter((line) => line !== "" && !EXIT_CODE.test(line) && !ECHOED_COMMAND.test(line));
+	return shortenEnd(toOneLine(lines.find(isProblem) ?? lines.at(-1) ?? ""), MAX_PROBLEM_LENGTH);
 };
 const isMistake = (text) => text.startsWith("<tool_use_error>") && !text.includes("denied by your perm");
 /**
@@ -6503,6 +6715,142 @@ const readOutcome = (answer, { isAborted, ms, tool }) => {
 		ms
 	};
 };
+// src/saved-answer.ts
+const PRINTED_NOTHING = "(Bash completed with no output)";
+const FILE_IS_EMPTY = "<system-reminder>";
+const NO_REST = "\n… The rest can't be read.";
+const MAX_PRINTED_LENGTH = 3e4;
+const MAX_PICTURE_BYTES = 2796302;
+const NUMBERED_LINE = /^ *(?<number>\d+)[\t→](?<line>.*)$/su;
+const LARGE_OUTPUT = /^<persisted-output>\n[^\n]* saved to: (?<path>[^\n]+)\n\nPreview [^\n]*\n(?<preview>.*?)(?:\n\.\.\.)?\n<\/persisted-output>$/su;
+const FAILED = /^Exit code \d+\n/u;
+const LEFT_OUT = /\n\n\.{3} \[(?<length>\d+) characters truncated\] \.{3}\n\n/u;
+const commandSchema = looseObject({
+	backgroundTaskId: string().optional(),
+	isImage: boolean().optional(),
+	persistedOutputPath: string().optional(),
+	stderr: string(),
+	stdout: string()
+});
+const emptiedFileSchema = looseObject({
+	file: looseObject({ content: literal("") }),
+	type: literal("text")
+});
+const createEmptied = (tool, text) => {
+	if (tool === "Bash") return {
+		isImage: text === "",
+		persistedOutputPath: LARGE_OUTPUT.exec(text)?.groups?.["path"],
+		stderr: "",
+		stdout: ""
+	};
+	const start = NUMBERED_LINE.exec(text)?.groups?.["number"];
+	return tool === "Read" && (start !== void 0 || text.startsWith(FILE_IS_EMPTY)) ? {
+		file: {
+			content: "",
+			startLine: Number(start ?? 1)
+		},
+		type: "text"
+	} : void 0;
+};
+const findPrinted = (text, taskId) => {
+	if (text === PRINTED_NOTHING) return "";
+	const lines = text.split("\n");
+	const end = lines.findIndex((line) => taskId !== void 0 && line.includes(taskId));
+	return end === -1 ? text : lines.slice(0, end).join("\n");
+};
+const readEndOrKeepStart = async ($, path, start) => {
+	try {
+		const { isWhole, text } = await readFileEnd($, path);
+		return {
+			isWhole,
+			stdout: text
+		};
+	} catch {
+		return { stdout: `${start}${NO_REST}` };
+	}
+};
+const readPicture = async ($, path) => {
+	try {
+		const { size } = await $.fs.stat(path);
+		return size > MAX_PICTURE_BYTES ? "" : await $.fs.read(path);
+	} catch {
+		return "";
+	}
+};
+const restoreCommand = async ($, command, text) => {
+	const { persistedOutputPath: path, ...rest } = command;
+	const isEmptied = command.stdout === "" && command.stderr === "";
+	if (command.isImage === true) return isEmptied ? {
+		...rest,
+		stdout: path === void 0 ? "" : await readPicture($, path)
+	} : command;
+	if (path !== void 0) {
+		const preview = LARGE_OUTPUT.exec(text)?.groups?.["preview"] ?? text;
+		const start = isEmptied ? preview : command.stdout;
+		return {
+			...rest,
+			...await readEndOrKeepStart($, path, start)
+		};
+	}
+	return isEmptied ? {
+		...rest,
+		stdout: findPrinted(text, command.backgroundTaskId)
+	} : command;
+};
+const markCutEnd = (text) => {
+	const [exit = ""] = FAILED.exec(text) ?? [];
+	const leftOut = LEFT_OUT.exec(text);
+	return text.length - exit.length - (leftOut?.[0].length ?? 0) + Number(leftOut?.groups?.["length"] ?? 0) === MAX_PRINTED_LENGTH ? `${text}${NO_REST}` : text;
+};
+const findLines = (text) => text.split("\n").flatMap((line) => NUMBERED_LINE.exec(line)?.groups?.["line"] ?? []).join("\n");
+/**
+* Puts back what is missing from a result.
+*
+* Of a large output, the result has only the start, and a file has all of it. The end
+* matters most, so that is read from the file. When the file is gone, the start stays,
+* and says that it is one. So does the output of a command that failed, which gets no
+* file: Claude Code keeps 30,000 characters of it, and then leaves out their middle.
+*
+* Behind an app, Claude Code empties what a command printed and what `Read` found once
+* the result is saved, and an older call of a subagent has no result at all. Then only
+* the text that Claude read is left. That has more in it: a line that names the task of
+* a command in the background, the numbers of the lines of a file, and reminders.
+*
+* A picture that a command printed has no text. Of a large one, a file has all of it. Of
+* the others, only that there was one is left, until the session is resumed.
+* `original-picture.ts` puts back those that `Read` found.
+*/
+const restoreAnswer = async ($, tool, answer) => {
+	const { isError, text } = answer;
+	if (isError) return tool === "Bash" ? {
+		...answer,
+		text: markCutEnd(text)
+	} : answer;
+	const result = answer.result ?? createEmptied(tool, text);
+	const { data: command } = commandSchema.safeParse(result);
+	if (command !== void 0) {
+		const restored = await restoreCommand($, command, text);
+		return restored === command ? answer : {
+			...answer,
+			result: restored
+		};
+	}
+	const { data: read } = emptiedFileSchema.safeParse(result);
+	if (read !== void 0) {
+		const file = {
+			...read.file,
+			content: findLines(text)
+		};
+		return {
+			...answer,
+			result: {
+				...read,
+				file
+			}
+		};
+	}
+	return answer;
+};
 // src/uses.ts
 const recent = /* @__PURE__ */ new Map();
 /**
@@ -6521,59 +6869,61 @@ const toAnswer = (ran) => ({
 	result: ran.result,
 	text: ran.deny ?? ran.text ?? ""
 });
-/**
-* The calls of Claude or of a subagent that its conversation has. Null when this session
-* can't read that conversation.
-*/
-const readUses = async ($, agent) => {
-	const messages = await $.session.messages(agent === null ? {} : { agentId: agent.id });
-	return "deny" in messages ? null : messages.flatMap(({ toolUses }) => toolUses);
-};
-/**
-* Finds the input and the result of a call. One without a result yet isn't remembered,
-* so that the next look finds the result.
-*/
-const findUse = async ($, { agent, id }) => {
+const findAsSaved = async ($, { agent, id }) => {
 	const known = recent.get(id);
 	if (known !== void 0) return {
 		kind: "found",
 		use: known
 	};
-	const uses = await readUses($, agent);
-	if (uses === null) return { kind: "unreadable" };
-	const saved = uses.find((use) => use.tool_use_id === id);
+	const messages = await $.session.messages(agent === null ? {} : { agentId: agent.id });
+	if ("deny" in messages) return { kind: "unreadable" };
+	const saved = messages.flatMap(({ toolUses }) => toolUses).find((use) => use.tool_use_id === id);
 	if (saved === void 0) return { kind: "gone" };
 	const { input, isError = false, result, text } = saved;
-	const use = {
-		answer: text === void 0 ? null : {
-			isError,
-			result,
-			text
-		},
-		input
+	return {
+		kind: "found",
+		use: {
+			answer: text === void 0 ? null : {
+				isError,
+				result,
+				text
+			},
+			input
+		}
 	};
-	if (use.answer !== null) rememberUse(id, use);
+};
+/**
+* Finds the input and the result of a call, and puts back what is missing from the
+* result. One without a result yet isn't remembered, so that the next look finds it.
+*/
+const findUse = async ($, call) => {
+	const found = await findAsSaved($, call);
+	if (found.kind !== "found" || found.use.answer === null) return found;
+	const answer = await restoreAnswer($, call.tool, found.use.answer);
+	const use = {
+		...found.use,
+		answer
+	};
+	rememberUse(call.id, use);
 	return {
 		kind: "found",
 		use
 	};
 };
 // src/recording.ts
-const MAX_SUBJECT_LENGTH = 200;
+const MAX_PATH_LENGTH = 400;
+const MAX_TEXT_LENGTH = 200;
 const MAX_TASK_LENGTH = 100;
 const savePhase = async ($, id, change) => {
 	await changeCalls($, (all) => changePhase(all, id, change));
 };
-const shortenSubject = ({ kind, text }, root) => {
-	const shortest = kind === "path" && text.startsWith(`${root}/`) ? text.slice(root.length + 1) : text;
-	return {
-		kind,
-		text: toOneLine(shortest, MAX_SUBJECT_LENGTH)
-	};
-};
+const shortenSubject = ({ kind, text }, root) => ({
+	kind,
+	text: kind === "path" ? shortenStart(toOneLine(removeRoot(text, root)), MAX_PATH_LENGTH) : shortenEnd(toOneLine(text), MAX_TEXT_LENGTH)
+});
 const findAgent = async ($, id) => {
 	const known = (await $.agent.list()).find((agent) => agent.id === id);
-	const task = toOneLine(known?.description ?? "", MAX_TASK_LENGTH);
+	const task = shortenEnd(toOneLine(known?.description ?? ""), MAX_TASK_LENGTH);
 	return {
 		id,
 		task: task === "" ? "Subagent" : task
@@ -6673,169 +7023,63 @@ const recordCalls = (on) => {
 		}
 	});
 };
-// src/original-picture.ts
-const convertedSchema = object({
-	answer: object({
-		isError: literal(false),
-		result: object({
-			file: imageSchema.extend({
-				originalSize: number().max(MAX_PNG_BYTES),
-				type: _enum([
-					"image/gif",
-					"image/jpeg",
-					"image/webp"
-				])
-			}),
-			type: literal("image")
-		}),
-		text: string()
-	}),
-	input: object({ file_path: string().regex(/\.png$/iu) })
-});
-const readIfUnchanged = async ($, path, expectedSize) => {
-	try {
-		const { size } = await $.fs.stat(path);
-		if (size !== expectedSize) return null;
-		const { base64 } = await $.fs.read(path, { as: "bytes" });
-		return base64;
-	} catch {
-		return null;
-	}
+// src/app-blocks.ts
+const HUNK_START = /^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/mu;
+const SPARE_DIGITS = 2;
+const NARROWEST_LETTER_PIXELS = 6.6;
+/** How large a column and a row are in the desktop app. */
+const CELL_PIXELS$1 = {
+	height: 20,
+	width: 8.4
+};
+const countDigits = (amount) => String(amount).length;
+const describeLines = (first, last) => first === last ? `Line ${writeNumber(first)}` : `Lines ${writeNumber(first)}–${writeNumber(last)}`;
+const fitNumbers = (block) => {
+	const { startLine, ...unnumbered } = block;
+	if (startLine === void 0) return [block];
+	const lineCount = block.source.split("\n").length;
+	const last = startLine + lineCount - 1;
+	return countDigits(last) <= countDigits(lineCount) + SPARE_DIGITS ? [block] : [note(describeLines(startLine, last)), unnumbered];
+};
+const isSafeToFill = ({ language, source }) => language === "json" || language === "log" || language === "bash" && !source.includes("\n");
+const fillWidth = (text, columns) => {
+	const lines = text.split("\n");
+	const last = lines.at(-1) ?? "";
+	const lettersPerLine = Math.ceil(columns * CELL_PIXELS$1.width / NARROWEST_LETTER_PIXELS);
+	return lines.some((line) => line.length >= lettersPerLine) ? text : `${text}${" ".repeat(lettersPerLine - last.length)}`;
+};
+const writeOutputAsCode = (block) => block.kind === "output" ? {
+	kind: "code",
+	language: HUNK_START.test(block.text) ? "diff" : "log",
+	source: block.text
+} : block;
+const fitToDesktop = (block, columns) => {
+	if (block.kind !== "code") return [block];
+	return isSafeToFill(block) ? [{
+		...block,
+		source: fillWidth(block.source, columns)
+	}] : fitNumbers(block);
 };
 /**
-* Puts the original of a PNG file in the place of the copy that Claude Code made of it.
-* Claude gets a large picture as a smaller JPEG, and a terminal draws only PNG.
+* Changes what a call shows to what the apps draw best.
 *
-* The file can be another picture by now. So it has to have the size that it had when
-* Claude read it, or the copy stays. The original is remembered with the call, because
-* the pane is drawn again every second while calls run.
+* Output becomes code, because the desktop app gives code a button to copy it, and
+* colors. For most output, the language of log files fits best.
+*
+* The desktop app makes a block of code only as wide as its longest line, and nothing
+* else can widen it. So there, spaces at the end fill the card. There are enough for the
+* smallest size of code that people can choose in the app, and those that don't fit are
+* not drawn. They are copied too, so only text gets them that they can't break: not files,
+* patches, or commands of several lines, where the last one can be the end of a heredoc.
+*
+* The desktop app makes the room for line numbers only two digits wider than the number
+* of lines needs, and cuts off the start of longer ones: of three lines from 1284 on,
+* the first would be 284. So there, a line above such code says which lines it has.
 */
-const restorePicture = async ($, id, use) => {
-	const { data: converted } = convertedSchema.safeParse(use);
-	if (converted === void 0) return use;
-	const { answer, input } = converted;
-	const { file } = answer.result;
-	const base64 = await readIfUnchanged($, input.file_path, file.originalSize);
-	if (base64 === null) return use;
-	const restored = {
-		answer: {
-			...answer,
-			result: {
-				file: {
-					...file,
-					base64,
-					type: "image/png"
-				},
-				type: "image"
-			}
-		},
-		input
-	};
-	rememberUse(id, restored);
-	return restored;
+const fitToApp = (blocks, { columns, surface }) => {
+	const drawable = blocks.map(writeOutputAsCode);
+	return surface === "desktop" ? drawable.flatMap((block) => fitToDesktop(block, columns)) : drawable;
 };
-// src/explain.ts
-const WHY_MISSING = {
-	gone: "This call is no longer in the conversation.",
-	unreadable: "This session can't read what this subagent did. A forked session has only the list."
-};
-/**
-* Finds what an expanded call shows. For a command that still runs, that includes
-* what it has printed so far. Once it is over its file is gone, while hooks can still
-* run, so a new file from then on is another command's.
-*/
-const explainCall = async ($, call, flight) => {
-	const found = await findUse($, call);
-	if (found.kind !== "found") return [note(WHY_MISSING[found.kind])];
-	const use = await restorePicture($, call.id, found.use);
-	const blocks = findTool(call.tool).explain(use);
-	if (flight === null || !flight.isRunningCommand) return blocks;
-	const { phase } = call;
-	const live = phase.kind === "running" && phase.ms === null ? await readLiveOutput($, flight.earlierFiles) : null;
-	return live === null ? [...blocks, note("The output appears when the command finishes.")] : [...blocks, ...output(live, "No output yet")];
-};
-// src/timing.ts
-const SECOND = 1e3;
-const MINUTE = 60 * SECOND;
-const HOUR = 60 * MINUTE;
-const SLOW = 2 * SECOND;
-const pad = (amount) => String(Math.floor(amount)).padStart(2, "0");
-/** Writes a duration in at most seven characters, such as `1m 02s`. */
-const formatDuration = (ms) => {
-	if (ms < MINUTE) return `${(Math.floor(ms / 100) / 10).toFixed(1)}s`;
-	return ms < HOUR ? `${Math.floor(ms / MINUTE)}m ${pad(ms % MINUTE / SECOND)}s` : `${Math.floor(ms / HOUR)}h ${pad(ms % HOUR / MINUTE)}m`;
-};
-/**
-* How wide the bar of a call is, next to that of the longest call. Only a call
-* of two seconds or more has one, so that the slow ones stand out.
-*/
-const measureBar = (ms, longestMs) => ms < SLOW ? 0 : Math.max(1, Math.round(ms / longestMs * 6));
-// src/grid.ts
-const MAX_NAME_COLUMNS = 16;
-const MAX_NAME_SHARE = 1 / 3;
-const MIN_SUBJECT_COLUMNS = 14;
-const SHORTEST_SHOWN_MS = 100;
-const ICON_COLUMNS = 1;
-/** One fact about a call. Empty when there is none. */
-const readFact = (phase) => {
-	if (phase.kind === "running") return "";
-	return phase.kind === "waiting" || phase.kind === "denied" ? phase.kind : phase.note;
-};
-/** Writes how long a call ran. Empty when that was too short to matter. */
-const readDuration = (call, now) => {
-	const ms = measure(call, now);
-	return ms < SHORTEST_SHOWN_MS ? "" : formatDuration(ms);
-};
-/**
-* Keeps the columns that fit, and makes the others 0 wide. The most important one
-* comes first: once one doesn't fit, those after it go too.
-*/
-const keepFitting = (widths, room) => {
-	let used = 0;
-	return widths.map((width) => {
-		used += width === 0 ? 0 : 2 + width;
-		return used > room ? 0 : width;
-	});
-};
-const findWidest = (calls, read) => Math.max(0, ...calls.map((call) => read(call)));
-const fitColumns = (calls, { longestMs, minSubjectColumns, now, textColumns }) => {
-	const nameColumns = Math.min(MAX_NAME_COLUMNS, Math.floor(textColumns * MAX_NAME_SHARE), findWidest(calls, ({ tool }) => shortenName(tool).length));
-	const [durationColumns = 0, factColumns = 0, barColumns = 0] = keepFitting([
-		findWidest(calls, (call) => readDuration(call, now).length),
-		findWidest(calls, ({ phase }) => readFact(phase).length),
-		findWidest(calls, (call) => measureBar(measure(call, now), longestMs))
-	], textColumns - ICON_COLUMNS - nameColumns - 2 - minSubjectColumns);
-	return {
-		barColumns,
-		durationColumns,
-		factColumns,
-		longestMs,
-		nameColumns,
-		textColumns
-	};
-};
-/**
-* Measures the columns that these calls share, in lines that are `textColumns`
-* wide. What a call is about gets the room that the others leave, and the others
-* leave it at least 14 columns, as long as there are that many.
-*/
-const measureGrid = (calls, textColumns, now) => fitColumns(calls, {
-	now,
-	textColumns,
-	longestMs: findWidest(calls, (call) => measure(call, now)),
-	minSubjectColumns: MIN_SUBJECT_COLUMNS
-});
-/**
-* Measures the columns of a call that is expanded, so it needn't line up with the
-* others in the grid. Its path is shown whole, so the other columns make room for all
-* of it. Its bar still compares with those of the others.
-*/
-const measureExpanded = (call, { longestMs, textColumns }, now) => fitColumns([call], {
-	longestMs,
-	now,
-	textColumns,
-	minSubjectColumns: call.subject.kind === "path" ? call.subject.text.length : MIN_SUBJECT_COLUMNS
-});
 // src/marks.ts
 const SPINNER = [
 	"⠋",
@@ -6888,26 +7132,164 @@ const MARKS = {
 };
 /** The icon of a phase at that moment. That of a running call turns. */
 const readIcon = ({ kind }, now) => kind === "running" ? SPINNER[Math.floor(now / 1e3) % SPINNER.length] : MARKS[kind].icon;
-// src/pane-blocks.tsx
-const CELL_PIXELS = {
-	height: 16,
-	width: 8
+// src/timing.ts
+const SECOND = 1e3;
+const MINUTE = 60 * SECOND;
+const HOUR = 60 * MINUTE;
+const DAY = 24 * HOUR;
+const LONGEST_IN_HOURS = 100 * HOUR;
+const SLOW = 2 * SECOND;
+const pad = (amount) => String(Math.floor(amount)).padStart(2, "0");
+/**
+* Writes a duration, such as `1m 02s`. In the first 100 days, it takes at most seven
+* characters.
+*/
+const formatDuration = (ms) => {
+	if (ms < MINUTE) return `${(Math.floor(ms / 100) / 10).toFixed(1)}s`;
+	if (ms < HOUR) return `${Math.floor(ms / MINUTE)}m ${pad(ms % MINUTE / SECOND)}s`;
+	return ms < LONGEST_IN_HOURS ? `${Math.floor(ms / HOUR)}h ${pad(ms % HOUR / MINUTE)}m` : `${Math.floor(ms / DAY)}d ${pad(ms % DAY / HOUR)}h`;
 };
+/**
+* How wide the bar of a call is, next to that of the longest call. Only a call
+* of two seconds or more has one, so that the slow ones stand out.
+*/
+const measureBar = (ms, longestMs) => ms < SLOW ? 0 : Math.max(1, Math.round(ms / longestMs * 6));
+// src/pane-facts.ts
+const SHORTEST_SHOWN_MS = 100;
+const MAX_NAME_SHARE = 1 / 3;
+/** One fact about a call. Empty when there is none. */
+const readFact = (phase) => {
+	if (phase.kind === "running") return "";
+	return phase.kind === "waiting" || phase.kind === "denied" ? phase.kind : phase.note;
+};
+/** Writes how long a call ran. Empty when that was too short to matter. */
+const readDuration = (call, now) => {
+	const ms = measure(call, now);
+	return ms < SHORTEST_SHOWN_MS ? "" : formatDuration(ms);
+};
+/** What went wrong with a call. Empty when nothing did, or not yet. */
+const readProblem = (phase) => "problem" in phase ? phase.problem : "";
+/** The most that is read from any of the calls, or 0 when there are none. */
+const findWidest = (calls, read) => Math.max(0, ...calls.map((call) => read(call)));
+/**
+* How wide the column with the names of the tools is, in lines that are `columns` wide.
+* One long name can't take the room that the other calls need for what they are about.
+*/
+const measureNames = (calls, columns) => {
+	const most = Math.min(16, Math.floor(columns * MAX_NAME_SHARE));
+	return Math.min(most, findWidest(calls, ({ tool }) => nameTool(tool, most).length));
+};
+// src/app-summary.tsx
+const ICON_COLUMNS$1 = 2;
+const GAP = 1;
+const TEXT_INDENT = 3;
+const BAR_ROWS = .3;
+const FILL_LINE = {
+	flexGrow: 1,
+	flexShrink: 1,
+	minWidth: 0,
+	width: 0
+};
+const SubjectText$1 = ({ isWhole, parts: { Text }, subject: { kind, text } }) => {
+	const { folder, name } = kind === "path" ? splitPath(text) : {
+		folder: "",
+		name: text
+	};
+	const space = name === "" ? "" : "  ";
+	return /* @__PURE__ */ h(Text, { wrap: isWhole ? "wrap" : "truncate-end" }, isWhole ? /* @__PURE__ */ h(Text, { dimColor: true }, folder) : null, name, isWhole || folder === "" ? null : /* @__PURE__ */ h(Text, { dimColor: true }, `${space}${folder}`));
+};
+const End = ({ children, minColumns, parts: { Box } }) => /* @__PURE__ */ h(Box, {
+	flexShrink: 0,
+	justifyContent: "flex-end",
+	minWidth: minColumns
+}, children);
+/**
+* The lines that tell what a call is about, and below them what went wrong.
+*
+* The apps can only cut a line at its end, so the name of a file comes before its
+* folder. An expanded call shows the path as it is written, on lines of its own, because
+* it is nowhere else.
+*
+* The apps break a line within a word only in a column. So what may be a long word, such
+* as a path, is in one.
+*/
+const AppSummary = ({ call, grid, isExpanded, now, parts }) => {
+	const { Box, Text } = parts;
+	const { phase, subject, tool } = call;
+	const { color, isQuiet } = MARKS[phase.kind];
+	const isWhole = isExpanded && subject.kind === "path";
+	const isBelow = grid.hasSubjectBelow || isWhole;
+	const problem = readProblem(phase);
+	const fact = readFact(phase);
+	const duration = readDuration(call, now);
+	const bar = measureBar(measure(call, now), grid.longestMs);
+	const about = /* @__PURE__ */ h(SubjectText$1, {
+		isWhole,
+		parts,
+		subject
+	});
+	return /* @__PURE__ */ h(Box, { flexDirection: "column" }, /* @__PURE__ */ h(Box, { columnGap: GAP }, /* @__PURE__ */ h(Box, {
+		flexShrink: 0,
+		width: ICON_COLUMNS$1
+	}, /* @__PURE__ */ h(Text, { color }, readIcon(phase, now))), /* @__PURE__ */ h(Box, isBelow ? FILL_LINE : {
+		flexShrink: 0,
+		width: grid.nameColumns
+	}, /* @__PURE__ */ h(Text, {
+		dimColor: isQuiet,
+		wrap: "truncate-end"
+	}, isBelow ? nameTool(tool) : nameTool(tool, grid.nameColumns))), isBelow ? null : /* @__PURE__ */ h(Box, FILL_LINE, about), grid.hasBars ? /* @__PURE__ */ h(Box, {
+		alignSelf: "center",
+		flexShrink: 0,
+		width: 6
+	}, bar === 0 ? null : /* @__PURE__ */ h(Box, {
+		backgroundColor: isQuiet ? "promptBorder" : color,
+		height: BAR_ROWS,
+		width: bar
+	})) : null, fact === "" && grid.factColumns === 0 ? null : /* @__PURE__ */ h(End, {
+		minColumns: grid.factColumns,
+		parts
+	}, /* @__PURE__ */ h(Text, isQuiet ? { dimColor: true } : { color }, fact)), duration === "" && grid.durationColumns === 0 ? null : /* @__PURE__ */ h(End, {
+		minColumns: grid.durationColumns,
+		parts
+	}, /* @__PURE__ */ h(Text, {
+		dimColor: isQuiet,
+		tabular: true
+	}, duration))), isBelow && subject.text !== "" ? /* @__PURE__ */ h(Box, {
+		flexDirection: "column",
+		paddingLeft: TEXT_INDENT
+	}, about) : null, problem === "" ? null : /* @__PURE__ */ h(Box, { paddingLeft: TEXT_INDENT }, /* @__PURE__ */ h(Text, {
+		color: "error",
+		wrap: "truncate-end"
+	}, problem)));
+};
+/**
+* What a call says in one line of text. Screen readers read it, and VS Code and the
+* mobile apps draw it in place of the boxes in a button.
+*/
+const describeCall = (call, now) => [
+	readIcon(call.phase, now),
+	nameTool(call.tool),
+	call.subject.text,
+	readFact(call.phase),
+	readDuration(call, now),
+	readProblem(call.phase)
+].filter((text) => text !== "").join(" ");
+// src/pane-blocks.tsx
 const MAX_IMAGE_ROWS = 20;
-const OPEN_LABEL = `Open picture`;
+const OPEN_LABEL = keepTogether("Open picture");
 /**
 * Fits a picture in a room that many columns wide, and keeps its shape. It is
-* drawn at its own size when there is room, for a cell of about 8 by 16 pixels.
+* drawn at its own size when there is room.
 */
-const fitImage = ({ height, width }, room) => {
-	const scale = Math.min(1, room * CELL_PIXELS.width / width, MAX_IMAGE_ROWS * CELL_PIXELS.height / height);
+const fitImage = ({ height, width }, room, cell) => {
+	const scale = Math.min(1, room * cell.width / width, MAX_IMAGE_ROWS * cell.height / height);
 	return {
-		columns: Math.max(1, Math.round(width * scale / CELL_PIXELS.width)),
-		rows: Math.max(1, Math.round(height * scale / CELL_PIXELS.height))
+		columns: Math.max(1, Math.round(width * scale / cell.width)),
+		rows: Math.max(1, Math.round(height * scale / cell.height))
 	};
 };
 /** One part of what an expanded call shows. */
-const Detail = ({ block, columns, parts: { Box, Code, Image, Link, Markdown, Text } }) => {
+const Detail = ({ block, cellPixels, columns, parts: { Box, Code, Image, Link, Markdown, Text } }) => {
 	switch (block.kind) {
 		case "code": {
 			const { kind: _kind, ...props } = block;
@@ -6921,7 +7303,7 @@ const Detail = ({ block, columns, parts: { Box, Code, Image, Link, Markdown, Tex
 		case "image": {
 			const { caption, drawing, href } = block;
 			return /* @__PURE__ */ h(Box, { flexDirection: "column" }, drawing === null ? null : /* @__PURE__ */ h(Image, {
-				...fitImage(drawing, columns),
+				...fitImage(drawing, columns, cellPixels),
 				alt: drawing.alt,
 				source: { png: drawing.png }
 			}), /* @__PURE__ */ h(Text, null, /* @__PURE__ */ h(Text, { dimColor: true }, caption), href === null ? null : /* @__PURE__ */ h(Text, { dimColor: true }, " · "), href === null ? null : /* @__PURE__ */ h(Link, { href }, /* @__PURE__ */ h(Text, { color: "suggestion" }, OPEN_LABEL))));
@@ -6932,15 +7314,569 @@ const Detail = ({ block, columns, parts: { Box, Code, Image, Link, Markdown, Tex
 		default: return block;
 	}
 };
-// src/pane-summary.tsx
+// src/pane-button.tsx
+/** What expands a call when it is pressed, or collapses it. */
+const CallButton = ({ call, children, hasAutoFocus, isExpanded, label, onToggle, parts: { Button } }) => /* @__PURE__ */ h(Button, {
+	key: callKey(call.id, isExpanded),
+	...hasAutoFocus && { autoFocus: true },
+	...label !== void 0 && { label },
+	onPress: onToggle,
+	plain: true
+}, children);
+/** What the button of an expanded call says, by the conversation that it opens. */
+const labelConversation = ({ agentId }) => agentId === void 0 ? "← Back to Claude" : "Open subagent →";
+// src/app-call.tsx
+const EDGES_COLUMNS = 4;
+const readEdge = ({ kind }) => {
+	const { color, isQuiet } = MARKS[kind];
+	return {
+		borderColor: isQuiet ? "promptBorder" : color,
+		borderStyle: "round"
+	};
+};
+/**
+* How each layout looks: the space between the calls, how much more of it an expanded
+* one has around it, and the edge and the padding of a collapsed one.
+*
+* VS Code draws only the text of a collapsed call, so there a gap between cards would be
+* an empty line between texts. The gap `sm` is none there, and some in the desktop app.
+*/
+const APP_LAYOUTS = {
+	cards: {
+		expandedMargin: 0,
+		gap: "sm",
+		hasEdge: true,
+		paddingY: "sm"
+	},
+	rows: {
+		expandedMargin: 1,
+		gap: 0,
+		hasEdge: false,
+		paddingY: "xs"
+	}
+};
+/** A call as a card or a row, which can be pressed anywhere. */
+const AppCall = ({ call, grid, layout, now, parts, ...button }) => {
+	const { Box } = parts;
+	const { hasEdge, paddingY } = APP_LAYOUTS[layout];
+	return /* @__PURE__ */ h(CallButton, {
+		...button,
+		call,
+		isExpanded: false,
+		label: describeCall(call, now),
+		parts
+	}, /* @__PURE__ */ h(Box, {
+		...hasEdge && readEdge(call.phase),
+		flexDirection: "column",
+		paddingX: "md",
+		paddingY
+	}, /* @__PURE__ */ h(AppSummary, {
+		call,
+		grid,
+		isExpanded: false,
+		now,
+		parts
+	})));
+};
+const readRoom = (surface) => surface === "vscode" ? {
+	card: {
+		paddingX: 1,
+		paddingY: .5
+	},
+	details: { paddingLeft: "md" }
+} : {
+	card: { padding: 0 },
+	details: {
+		paddingBottom: "md",
+		paddingX: "md"
+	}
+};
+/**
+* A call with what it did below it. Only its first lines and the button at its end can
+* be pressed, because a button can hold boxes and text, but no code.
+*
+* A cell of the desktop app is 8.4 by 20 pixels. It keeps the shape of a picture, so in
+* a box for other cells there would be empty space around it. VS Code draws none.
+*
+* The desktop app pads a box with an edge, unless the box says how much. Here that is
+* nothing, so that the button reaches the edge. VS Code draws only the text of the button,
+* without the space around it. So there the box has some, and what is below the button
+* needs less.
+*/
+const ExpandedAppCall = ({ blocks, call, columns, grid, layout, now, onOpen, otherConversation, parts, surface, ...button }) => {
+	const { Box, Button } = parts;
+	const { card, details } = readRoom(surface);
+	const detailColumns = Math.max(1, columns - EDGES_COLUMNS);
+	return /* @__PURE__ */ h(Box, {
+		...readEdge(call.phase),
+		...card,
+		flexDirection: "column",
+		marginY: APP_LAYOUTS[layout].expandedMargin
+	}, /* @__PURE__ */ h(CallButton, {
+		...button,
+		call,
+		isExpanded: true,
+		label: describeCall(call, now),
+		parts
+	}, /* @__PURE__ */ h(Box, {
+		flexDirection: "column",
+		paddingX: "md",
+		paddingY: "sm"
+	}, /* @__PURE__ */ h(AppSummary, {
+		call,
+		grid,
+		isExpanded: true,
+		now,
+		parts
+	}))), /* @__PURE__ */ h(Box, {
+		...details,
+		flexDirection: "column",
+		rowGap: 1
+	}, fitToApp(blocks, {
+		surface,
+		columns: detailColumns
+	}).map((block) => /* @__PURE__ */ h(Detail, {
+		block,
+		cellPixels: CELL_PIXELS$1,
+		columns: detailColumns,
+		parts
+	})), otherConversation === null ? null : /* @__PURE__ */ h(Button, {
+		key: CONVERSATION,
+		onPress: async () => {
+			await onOpen(otherConversation);
+		}
+	}, labelConversation(otherConversation))));
+};
+// src/app-grid.ts
+const MIN_ONE_LINE_COLUMNS = 50;
+const MIN_LINED_UP_COLUMNS = 80;
+/**
+* Measures what the calls share in a pane of the apps that is `columns` wide. A column
+* is as wide as a zero there, and most letters are narrower, so a text nearly always
+* fits in as many columns as it has characters.
+*
+* In a narrow pane, what a call is about is on a line of its own. In a wider one it is
+* beside the name of the tool, and fills the line. Only the names line up then, so that
+* no call leaves room for what another has. In a wide pane there is room for that, so
+* the bars, facts and durations line up too.
+*/
+const measureAppGrid = (calls, columns, now) => {
+	const longestMs = findWidest(calls, (call) => measure(call, now));
+	const lineUp = (read) => columns < MIN_LINED_UP_COLUMNS ? 0 : findWidest(calls, read);
+	return {
+		longestMs,
+		durationColumns: lineUp((call) => readDuration(call, now).length),
+		factColumns: lineUp(({ phase }) => readFact(phase).length),
+		hasBars: lineUp((call) => measureBar(measure(call, now), longestMs)) > 0,
+		hasSubjectBelow: columns < MIN_ONE_LINE_COLUMNS,
+		nameColumns: measureNames(calls, columns)
+	};
+};
+// src/pane-header.tsx
+const COUNTED = [
+	"waiting",
+	"running",
+	"failed",
+	"denied"
+];
+/**
+* The filter, how long all calls ran, and how many need attention. Those that may wait
+* for the person come first, because the end of the line can be cut.
+*
+* The box around the filter keeps VS Code from stretching it over the line, and a
+* terminal from cutting it.
+*/
+const Header = ({ calls, filter, now, onFilter, parts: { Box, Select, Text }, wrap }) => {
+	const total = calls.reduce((sum, call) => sum + measure(call, now), 0);
+	const counts = COUNTED.flatMap((kind) => {
+		const amount = calls.filter(({ phase }) => phase.kind === kind).length;
+		return amount === 0 ? [] : [{
+			amount,
+			kind
+		}];
+	});
+	return /* @__PURE__ */ h(Box, {
+		alignItems: "center",
+		columnGap: 2
+	}, /* @__PURE__ */ h(Box, { flexShrink: 0 }, /* @__PURE__ */ h(Select, {
+		key: FILTER,
+		onSelect: (value) => {
+			if (isFilter(value)) onFilter(value);
+		},
+		options: Object.entries(FILTERS).map(([value, { label }]) => ({
+			label,
+			value
+		})),
+		value: filter
+	})), /* @__PURE__ */ h(Text, { wrap }, /* @__PURE__ */ h(Text, { dimColor: true }, keepTogether(formatDuration(total))), counts.map(({ amount, kind }) => /* @__PURE__ */ h(Text, { color: MARKS[kind].color }, keepTogether(" ·"), " ", keepTogether(`${amount} ${kind}`)))));
+};
+// src/pane-caller.tsx
+/** Tells who made the calls below it: a subagent, by its task, or Claude itself. */
+const Caller = ({ agent, parts: { Text }, wrap }) => /* @__PURE__ */ h(Text, {
+	dimColor: true,
+	wrap
+}, agent === null ? "Claude" : `↳ ${agent.task}`);
+// src/pane-list.tsx
+/**
+* The calls, oldest first. The keyboard starts at the newest.
+*
+* Where someone else makes the calls from there on, a line says who. An expanded call
+* of a subagent always has that line, because the list scrolls to it, and the line
+* above the calls before it can be out of view.
+*
+* That line is in the entry of the call, so that scrolling to the call shows it too. Only
+* VS Code needs it apart: it draws a button as one of a list, with its sign beside the
+* lines of its text, when it is the first thing in its entry.
+*/
+const CallList = ({ callerIndent, calls, drawCollapsed, drawExpanded, expanded, gap, hasCallersApart, onOpen, onToggle, parts }) => {
+	const { Box } = parts;
+	return /* @__PURE__ */ h(Box, {
+		flexDirection: "column",
+		rowGap: gap
+	}, calls.flatMap((call, index) => {
+		const isExpanded = call.id === expanded?.id;
+		const hasCaller = changesCaller(call, calls[index - 1]) || isExpanded && call.agent !== null;
+		const listed = {
+			call,
+			hasAutoFocus: call === calls.at(-1),
+			onToggle: async () => {
+				await onToggle(call);
+			}
+		};
+		const caller = hasCaller ? /* @__PURE__ */ h(Box, {
+			flexDirection: "column",
+			paddingLeft: callerIndent
+		}, /* @__PURE__ */ h(Caller, {
+			agent: call.agent,
+			parts,
+			wrap: isExpanded ? "wrap" : "truncate-end"
+		})) : null;
+		const entry = /* @__PURE__ */ h(Box, {
+			flexDirection: "column",
+			key: entryKey(call.id, isExpanded)
+		}, hasCallersApart ? null : caller, isExpanded ? drawExpanded({
+			...listed,
+			blocks: expanded.blocks,
+			onOpen,
+			otherConversation: expanded.otherConversation
+		}) : drawCollapsed(listed));
+		return hasCallersApart ? [caller, entry] : [entry];
+	}));
+};
+// src/app-pane.tsx
+/**
+* All that the pane shows in the apps. They write in letters of different widths, draw
+* no focus or scrollbar beside the calls, and scroll the pane as a whole. So here each
+* call fills the line it is on, and `measureAppGrid` says what lines up.
+*/
+const AppTimeline = ({ all, columns, expanded, filter, layout, now, onFilter, onOpen, onToggle, parts, shown, surface }) => {
+	const { Box, Text } = parts;
+	const grid = measureAppGrid(shown, columns, now);
+	return /* @__PURE__ */ h(Box, {
+		flexDirection: "column",
+		rowGap: 1,
+		width: "100%"
+	}, /* @__PURE__ */ h(Header, {
+		calls: all,
+		filter,
+		now,
+		onFilter,
+		parts,
+		wrap: "wrap"
+	}), shown.length === 0 ? /* @__PURE__ */ h(Text, { dimColor: true }, FILTERS[filter].none) : /* @__PURE__ */ h(CallList, {
+		callerIndent: "md",
+		calls: shown,
+		drawCollapsed: (listed) => /* @__PURE__ */ h(AppCall, {
+			...listed,
+			grid,
+			layout,
+			now,
+			parts
+		}),
+		drawExpanded: (listed) => /* @__PURE__ */ h(ExpandedAppCall, {
+			...listed,
+			columns,
+			grid,
+			layout,
+			now,
+			parts,
+			surface
+		}),
+		expanded,
+		gap: APP_LAYOUTS[layout].gap,
+		hasCallersApart: surface === "vscode",
+		onOpen,
+		onToggle,
+		parts
+	}));
+};
+// src/conversation.ts
+const MAIN = {};
+/**
+* Finds the conversation that the button of a call opens. Null when there is none to
+* open, so the call needs no button.
+*
+* Claude Code can show a subagent only as long as it lists it. That is until about half
+* a minute after it ends, or just until it ends when Claude waits for it. VS Code never
+* shows one when a mod asks for it.
+*
+* What the person writes goes to the subagent on screen. So while there is one, every
+* other call leads back to Claude.
+*/
+const findConversation = async ($, { agent }, { surface, view }) => {
+	if (surface === "vscode") return null;
+	if (agent !== null && agent.id !== view.agentId) {
+		if ((await $.agent.list()).some(({ id }) => id === agent.id)) return { agentId: agent.id };
+	}
+	return view.agentId === void 0 ? null : MAIN;
+};
+/**
+* Opens a conversation, or says that it can't. A subagent can be gone by now.
+*
+* Once all subagents have ended, Claude Code lists them below the prompt box only while
+* one is on screen. So in a fullscreen terminal the pane gets lower here, and after a
+* click it would leave the button that leads back out of view.
+*/
+const openConversation = async ($, conversation) => {
+	if (!await hasMoved($.ui.view(conversation))) $.ui.toast("Claude Code can't open that conversation right now.");
+	else if (conversation.agentId !== void 0) await hasMoved($.ui.scroll({
+		in: PANE,
+		to: { key: CONVERSATION }
+	}));
+};
+// src/original-picture.ts
+const pictureSchema = imageSchema.extend({ originalSize: number().max(MAX_PNG_BYTES) });
+const withoutOriginalSchema = object({
+	answer: object({
+		isError: literal(false),
+		result: object({
+			file: union([pictureSchema.extend({ base64: literal("") }), pictureSchema.extend({ type: _enum([
+				"image/gif",
+				"image/jpeg",
+				"image/webp"
+			]) })]),
+			type: literal("image")
+		}),
+		text: string()
+	}),
+	input: object({ file_path: string().regex(/\.png$/iu) })
+});
+const readIfUnchanged = async ($, path, expectedSize) => {
+	try {
+		const { size } = await $.fs.stat(path);
+		if (size !== expectedSize) return null;
+		const { base64 } = await $.fs.read(path, { as: "bytes" });
+		return base64;
+	} catch {
+		return null;
+	}
+};
+/**
+* Puts the original of a PNG file in the place of what Claude Code has of it. That is a
+* smaller JPEG when the picture is large, and a terminal draws only PNG. Behind an app
+* it is nothing at all, once the call isn't one of the newest.
+*
+* The file can be another picture by now. So it has to have the size that it had when
+* Claude read it, or the copy stays. The original is remembered with the call, because
+* the pane is drawn again every second while calls run.
+*/
+const restorePicture = async ($, id, use) => {
+	const { data: found } = withoutOriginalSchema.safeParse(use);
+	if (found === void 0) return use;
+	const { answer, input } = found;
+	const { file } = answer.result;
+	const base64 = await readIfUnchanged($, input.file_path, file.originalSize);
+	if (base64 === null) return use;
+	const restored = {
+		answer: {
+			...answer,
+			result: {
+				file: {
+					...file,
+					base64,
+					type: "image/png"
+				},
+				type: "image"
+			}
+		},
+		input
+	};
+	rememberUse(id, restored);
+	return restored;
+};
+// src/explain.ts
+const WHY_MISSING = {
+	gone: "What this call did can't be read anymore. Most likely, Claude Code has compacted the conversation since.",
+	unreadable: "This session can't read what this subagent did. A forked session has only the list."
+};
+const explainUse = async ($, call, flight) => {
+	const found = await findUse($, call);
+	if (found.kind !== "found") return [note(WHY_MISSING[found.kind])];
+	const use = await restorePicture($, call.id, found.use);
+	const blocks = findTool(call.tool).explain(use);
+	if (flight === null || !flight.isRunningCommand) return blocks;
+	const { phase } = call;
+	const live = phase.kind === "running" && phase.ms === null ? await readLiveOutput($, flight.earlierFiles) : null;
+	return live === null ? [...blocks, note("The output appears when the command finishes.")] : [...blocks, ...output(live.text, {
+		isWhole: live.isWhole,
+		none: "No output yet"
+	})];
+};
+/**
+* Finds what an expanded call shows. For a command that still runs, that includes
+* what it has printed so far. Once it is over its file is gone, while hooks can still
+* run, so a new file from then on is another command's.
+*
+* The settings that allow a tool name it as a whole. Where the line of the call names it
+* in another way, or has no room for all of its name, that name is here.
+*/
+const explainCall = async ($, call, flight) => {
+	const { tool } = call;
+	return [...nameTool(tool) === tool && tool.length <= 16 ? [] : [note(tool)], ...await explainUse($, call, flight)];
+};
+// src/terminal-blocks.ts
+const MARGIN = /^[\s>]*/u;
+const LIST_MARKERS = /^(?:(?:[*+-]|\d+[.)])\s+)+/u;
+const FENCE = /^(?:`{3,}|~{3,})/u;
+const CELL_EDGE = /(?<!\\)\|/u;
+const DELIMITER = /^:?-+:?$/u;
+const BOLD = "**";
+const WIDE = /[\p{Emoji_Presentation}\p{Script=Han}\p{Script=Hangul}\p{Script=Hiragana}\p{Script=Katakana}\u3000-\u303F\uFF01-\uFF60]/gu;
+const MIN_CELL_COLUMNS = 3;
+const LINE_COLUMNS = 1;
+const readMargin = (line) => MARGIN.exec(line)?.[0] ?? "";
+const readRow = (line) => {
+	const cells = line.slice(readMargin(line).length).trim().split(CELL_EDGE);
+	const start = cells[0] === "" ? 1 : 0;
+	const end = cells.at(-1) === "" ? -1 : cells.length;
+	return cells.slice(start, end).map((cell) => cell.trim());
+};
+const isHead = (line, next = "") => {
+	if (!line.includes("|") || !next.includes("|")) return false;
+	const delimiters = readRow(next);
+	return delimiters.length === readRow(line).length && delimiters.every((cell) => DELIMITER.test(cell));
+};
+const followFence = (open, line) => {
+	const text = line.slice(readMargin(line).length).replace(LIST_MARKERS, "");
+	const fence = FENCE.exec(text)?.[0] ?? "";
+	const rest = text.slice(fence.length);
+	if (open === "") return rest.includes("`") ? "" : fence;
+	return fence.startsWith(open) && rest.trim() === "" ? "" : open;
+};
+const findTables = (lines) => {
+	const tables = [];
+	let fence = "";
+	for (const [start, line] of lines.entries()) {
+		const isBelowTable = start >= (tables.at(-1)?.end ?? 0);
+		fence = followFence(fence, line);
+		if (isBelowTable && fence === "" && isHead(line, lines[start + 1])) {
+			const rowCount = lines.slice(start + 2).findIndex((row) => !row.includes("|"));
+			tables.push({
+				end: rowCount === -1 ? lines.length : start + 2 + rowCount,
+				start
+			});
+		}
+	}
+	return tables;
+};
+const measureText = (text) => text.replaceAll(WIDE, "00").length;
+const measureTable = (head, rows) => {
+	const widths = head.map((_, index) => Math.max(MIN_CELL_COLUMNS, ...[head, ...rows].map((cells) => measureText(cells[index] ?? ""))));
+	return widths.reduce((sum, width) => sum + width, LINE_COLUMNS) + widths.length * 3;
+};
+const writeCell = (name, value) => {
+	const label = name.startsWith(BOLD) && name.endsWith(BOLD) ? name.slice(2, -2) : name;
+	return (label === "" ? value : `${BOLD}${label}:${BOLD} ${value}`).replaceAll(String.raw`\|`, "|");
+};
+const writeRows = (head, rows) => (rows.length === 0 ? [[]] : rows).flatMap((cells) => ["", ...head.map((name, index) => writeCell(name, cells[index] ?? "")).filter(Boolean)]);
+const rewriteTables = (text, columns) => {
+	const lines = text.split("\n");
+	for (const { end, start } of findTables(lines).toReversed()) {
+		const [first = "", , ...others] = lines.slice(start, end);
+		const margin = readMargin(first);
+		const head = readRow(first);
+		const rows = others.map(readRow);
+		if (margin.length + measureTable(head, rows) > columns) lines.splice(start, end - start, ...[...writeRows(head, rows), ""].map((line) => `${margin}${line}`));
+	}
+	return lines.join("\n");
+};
+/**
+* Changes what a call shows to what a terminal draws best, in that many columns.
+*
+* Claude Code makes a table of Markdown as wide as it wants to be, up to the width of the
+* whole window. In a pane, which is narrower, its lines then break and it falls apart. So
+* a table that is too wide becomes a paragraph for each row, with the name of the column
+* before each cell. That is longer, so it is cut again.
+*/
+const fitToTerminal = (blocks, columns) => blocks.flatMap((block) => {
+	if (block.kind !== "prose") return [block];
+	const text = rewriteTables(block.text, columns);
+	return text === block.text ? [block] : prose(text);
+});
+// src/terminal-grid.ts
+const MIN_SUBJECT_COLUMNS = 14;
+const ICON_COLUMNS = 1;
+/**
+* Keeps the columns that fit, and makes the others 0 wide. The most important one
+* comes first: once one doesn't fit, those after it go too.
+*/
+const keepFitting = (widths, room) => {
+	let used = 0;
+	return widths.map((width) => {
+		used += width === 0 ? 0 : 2 + width;
+		return used > room ? 0 : width;
+	});
+};
+const fitColumns = (calls, { longestMs, minSubjectColumns, now, textColumns }) => {
+	const nameColumns = measureNames(calls, textColumns);
+	const [durationColumns = 0, factColumns = 0, barColumns = 0] = keepFitting([
+		findWidest(calls, (call) => readDuration(call, now).length),
+		findWidest(calls, ({ phase }) => readFact(phase).length),
+		findWidest(calls, (call) => measureBar(measure(call, now), longestMs))
+	], textColumns - ICON_COLUMNS - nameColumns - 2 - minSubjectColumns);
+	return {
+		barColumns,
+		durationColumns,
+		factColumns,
+		longestMs,
+		nameColumns,
+		textColumns
+	};
+};
+/**
+* Measures the columns that these calls share, in lines that are `textColumns`
+* wide. What a call is about gets the room that the others leave, and the others
+* leave it at least 14 columns, as long as there are that many.
+*/
+const measureGrid = (calls, textColumns, now) => fitColumns(calls, {
+	now,
+	textColumns,
+	longestMs: findWidest(calls, (call) => measure(call, now)),
+	minSubjectColumns: MIN_SUBJECT_COLUMNS
+});
+/**
+* Measures the columns of a call that is expanded, so it needn't line up with the
+* others in the grid. Its path is shown whole, so the other columns make room for all
+* of it. Its bar still compares with those of the others.
+*/
+const measureExpanded = (call, { longestMs, textColumns }, now) => fitColumns([call], {
+	longestMs,
+	now,
+	textColumns,
+	minSubjectColumns: call.subject.kind === "path" ? call.subject.text.length : MIN_SUBJECT_COLUMNS
+});
+// src/terminal-summary.tsx
 /** Where a subject is cut when its line is too short. A path keeps its end. */
 const CUTS = {
 	path: "truncate-start",
 	text: "truncate-end"
 };
 const SubjectText = ({ parts: { Text }, subject: { kind, text }, wrap }) => {
-	const nameStart = kind === "path" ? text.lastIndexOf("/") + 1 : 0;
-	return /* @__PURE__ */ h(Text, { wrap }, /* @__PURE__ */ h(Text, { dimColor: true }, text.slice(0, nameStart)), text.slice(nameStart));
+	const { folder, name } = kind === "path" ? splitPath(text) : {
+		folder: "",
+		name: text
+	};
+	return /* @__PURE__ */ h(Text, { wrap }, /* @__PURE__ */ h(Text, { dimColor: true }, folder), name);
 };
 const Column = ({ children, parts: { Box }, width }) => /* @__PURE__ */ h(Box, {
 	flexShrink: 0,
@@ -6952,7 +7888,7 @@ const Summary = ({ call, grid, now, parts, wrap }) => {
 	const { Box, Text } = parts;
 	const { phase, subject, tool } = call;
 	const { color, isQuiet } = MARKS[phase.kind];
-	const problem = "problem" in phase ? phase.problem : "";
+	const problem = readProblem(phase);
 	return /* @__PURE__ */ h(Box, {
 		flexDirection: "column",
 		width: grid.textColumns
@@ -6967,7 +7903,7 @@ const Summary = ({ call, grid, now, parts, wrap }) => {
 	}, /* @__PURE__ */ h(Text, {
 		dimColor: isQuiet,
 		wrap: "truncate-end"
-	}, shortenName(tool))), /* @__PURE__ */ h(Box, {
+	}, nameTool(tool, grid.nameColumns))), /* @__PURE__ */ h(Box, {
 		flexShrink: 1,
 		minWidth: 0
 	}, /* @__PURE__ */ h(SubjectText, {
@@ -6997,15 +7933,13 @@ const Summary = ({ call, grid, now, parts, wrap }) => {
 		wrap: "truncate-end"
 	}, problem)));
 };
-// src/pane-call.tsx
+// src/terminal-call.tsx
 const FOCUS_COLUMNS = 1;
 const PADDING_COLUMNS = 1;
-const CallButton = ({ call, children, hasAutoFocus, isExpanded, onToggle, parts: { Button } }) => /* @__PURE__ */ h(Button, {
-	key: callKey(call.id, isExpanded),
-	...hasAutoFocus && { autoFocus: true },
-	onPress: onToggle,
-	plain: true
-}, children);
+const CELL_PIXELS = {
+	height: 16,
+	width: 8
+};
 const cardEdge = ({ kind }) => {
 	const { color, isQuiet } = MARKS[kind];
 	return {
@@ -7050,23 +7984,19 @@ const CallRow = ({ call, grid, hasAutoFocus, now, onToggle, parts }) => {
 		wrap: CUTS[call.subject.kind]
 	})));
 };
-const REVEAL_LABELS = {
-	call: "Show in conversation →",
-	main: "← Back to Claude",
-	start: "Show where it started →",
-	subagent: "Open subagent →"
-};
-const RevealButton = ({ destination, onReveal, parts: { Box, Button, Text } }) => /* @__PURE__ */ h(Button, {
-	key: "reveal",
-	onPress: onReveal,
+const ConversationButton = ({ conversation, onOpen, parts: { Box, Button, Text } }) => /* @__PURE__ */ h(Button, {
+	key: CONVERSATION,
+	onPress: async () => {
+		await onOpen(conversation);
+	},
 	plain: true
 }, /* @__PURE__ */ h(Box, {
 	borderColor: "subtle",
 	borderStyle: "round",
 	hover: { borderColor: "suggestion" },
-	key: "reveal-edge",
+	key: "conversation-edge",
 	paddingX: PADDING_COLUMNS
-}, /* @__PURE__ */ h(Text, { color: "suggestion" }, REVEAL_LABELS[destination])));
+}, /* @__PURE__ */ h(Text, { color: "suggestion" }, labelConversation(conversation))));
 /**
 * A call with what it did below it. Only its first lines and the button at its end can
 * be pressed, because a button can hold boxes and text, but no code. The padding at the
@@ -7075,7 +8005,7 @@ const RevealButton = ({ destination, onReveal, parts: { Box, Button, Text } }) =
 * A path is shown whole, because it is nowhere else. Any other subject is part of
 * what is shown below it.
 */
-const ExpandedCall = ({ blocks, call, destination, grid, hasAutoFocus, now, onReveal, onToggle, parts }) => {
+const ExpandedCall = ({ blocks, call, grid, hasAutoFocus, now, onOpen, onToggle, otherConversation, parts }) => {
 	const { Box } = parts;
 	return /* @__PURE__ */ h(Box, { paddingLeft: FOCUS_COLUMNS }, /* @__PURE__ */ h(Box, {
 		...cardEdge(call.phase),
@@ -7098,111 +8028,31 @@ const ExpandedCall = ({ blocks, call, destination, grid, hasAutoFocus, now, onRe
 		paddingX: PADDING_COLUMNS,
 		rowGap: 1,
 		width: grid.textColumns + 2
-	}, blocks.map((block) => /* @__PURE__ */ h(Detail, {
+	}, fitToTerminal(blocks, grid.textColumns).map((block) => /* @__PURE__ */ h(Detail, {
 		block,
+		cellPixels: CELL_PIXELS,
 		columns: grid.textColumns,
 		parts
-	})), /* @__PURE__ */ h(Box, { marginLeft: -1 }, /* @__PURE__ */ h(RevealButton, {
-		destination,
-		onReveal,
+	})), otherConversation === null ? null : /* @__PURE__ */ h(Box, { marginLeft: -1 }, /* @__PURE__ */ h(ConversationButton, {
+		conversation: otherConversation,
+		onOpen,
 		parts
 	})))));
 };
-// src/pane-caller.tsx
-/** Tells who made the calls below it: a subagent, by its task, or Claude itself. */
-const Caller = ({ agent, parts: { Text }, wrap }) => /* @__PURE__ */ h(Text, {
-	dimColor: true,
-	wrap
-}, agent === null ? "Claude" : `↳ ${agent.task}`);
-// src/pane-header.tsx
-const COUNTED = [
-	"failed",
-	"denied",
-	"waiting",
-	"running"
-];
-/** The filter, how long all calls ran, and how many need attention. */
-const Header = ({ calls, filter, now, onFilter, parts: { Box, Select, Text } }) => {
-	const total = calls.reduce((sum, call) => sum + measure(call, now), 0);
-	const counts = COUNTED.flatMap((kind) => {
-		const amount = calls.filter(({ phase }) => phase.kind === kind).length;
-		return amount === 0 ? [] : [{
-			amount,
-			kind
-		}];
-	});
-	return /* @__PURE__ */ h(Box, { columnGap: 2 }, /* @__PURE__ */ h(Select, {
-		key: "filter",
-		onSelect: (value) => {
-			if (isFilter(value)) onFilter(value);
-		},
-		options: Object.entries(FILTERS).map(([value, { label }]) => ({
-			label,
-			value
-		})),
-		value: filter
-	}), /* @__PURE__ */ h(Text, { wrap: "truncate-end" }, /* @__PURE__ */ h(Text, { dimColor: true }, formatDuration(total)), counts.map(({ amount, kind }) => /* @__PURE__ */ h(Text, { color: MARKS[kind].color }, ` · ${amount} ${kind}`))));
-};
-// src/pane-list.tsx
+// src/terminal-pane.tsx
+const HEADER_ROWS = 2;
+const MORE_ROWS = 1;
+const SCROLLBAR_COLUMNS = 1;
 const COLLAPSED_CALLS = {
 	cards: CallCard,
 	rows: CallRow
 };
 /**
-* The calls, oldest first. The keyboard starts at the newest.
-*
-* Where someone else makes the calls from there on, a line says who. An expanded call
-* of a subagent always has that line, because the list scrolls to it, and the line
-* above the calls before it can be out of view.
+* All that the pane shows in a terminal: the filter and the totals, which stay in place,
+* above the calls, which scroll.
 */
-const CallList = ({ calls, expanded, grid, layout, now, onReveal, onToggle, parts }) => {
-	const { Box } = parts;
-	const CollapsedCall = COLLAPSED_CALLS[layout];
-	return /* @__PURE__ */ h(Box, { flexDirection: "column" }, calls.map((call, index) => {
-		const isExpanded = call.id === expanded?.id;
-		const hasCaller = changesCaller(call, calls[index - 1]) || isExpanded && call.agent !== null;
-		const shared = {
-			call,
-			now,
-			parts,
-			hasAutoFocus: call === calls.at(-1),
-			onToggle: async () => {
-				await onToggle(call);
-			}
-		};
-		return /* @__PURE__ */ h(Box, {
-			flexDirection: "column",
-			key: entryKey(call.id, isExpanded)
-		}, hasCaller ? /* @__PURE__ */ h(Box, { paddingLeft: 2 }, /* @__PURE__ */ h(Caller, {
-			agent: call.agent,
-			parts,
-			wrap: isExpanded ? "wrap" : "truncate-end"
-		})) : null, isExpanded ? /* @__PURE__ */ h(ExpandedCall, {
-			...shared,
-			blocks: expanded.blocks,
-			destination: expanded.destination,
-			grid: measureExpanded(call, grid, now),
-			onReveal: async () => {
-				await onReveal(call, expanded.destination);
-			}
-		}) : /* @__PURE__ */ h(CollapsedCall, {
-			...shared,
-			grid
-		}));
-	}));
-};
-// src/pane.tsx
-const HEADER_ROWS = 2;
-const MORE_ROWS = 1;
-const SCROLLBAR_COLUMNS = 1;
-/**
-* All that the pane shows: the filter and the totals, which stay in place, above the
-* calls, which scroll.
-*/
-const Timeline = ({ calls, columns, expanded, filter, layout, now, onFilter, onReveal, onToggle, parts, rows }) => {
+const Timeline = ({ all, columns, expanded, filter, layout, now, onFilter, onOpen, onToggle, parts, rows, shown }) => {
 	const { Box, Text } = parts;
-	const { none, test } = FILTERS[filter];
-	const shown = calls.filter(test);
 	const textColumns = Math.max(1, columns - SCROLLBAR_COLUMNS - 5);
 	const grid = measureGrid(shown, textColumns, now);
 	const hasSubagents = shown.some(({ agent }) => agent !== null);
@@ -7210,15 +8060,17 @@ const Timeline = ({ calls, columns, expanded, filter, layout, now, onFilter, onR
 		cardRows: hasSubagents ? 5 : 4,
 		listRows: rows - HEADER_ROWS - MORE_ROWS
 	});
+	const CollapsedCall = COLLAPSED_CALLS[shownLayout];
 	return /* @__PURE__ */ h(Box, {
 		flexDirection: "column",
 		width: columns
 	}, /* @__PURE__ */ h(Box, { paddingLeft: 3 }, /* @__PURE__ */ h(Header, {
-		calls,
+		calls: all,
 		filter,
 		now,
 		onFilter,
-		parts
+		parts,
+		wrap: "truncate-end"
 	})), /* @__PURE__ */ h(Text, {
 		color: "subtle",
 		maxLines: 1
@@ -7226,13 +8078,25 @@ const Timeline = ({ calls, columns, expanded, filter, layout, now, onFilter, onR
 		flexDirection: "column",
 		overflowY: "scroll",
 		paddingRight: SCROLLBAR_COLUMNS
-	}, shown.length === 0 ? /* @__PURE__ */ h(Box, { paddingLeft: 3 }, /* @__PURE__ */ h(Text, { dimColor: true }, none)) : /* @__PURE__ */ h(CallList, {
+	}, shown.length === 0 ? /* @__PURE__ */ h(Box, { paddingLeft: 3 }, /* @__PURE__ */ h(Text, { dimColor: true }, FILTERS[filter].none)) : /* @__PURE__ */ h(CallList, {
+		callerIndent: 2,
 		calls: shown,
+		drawCollapsed: (listed) => /* @__PURE__ */ h(CollapsedCall, {
+			...listed,
+			grid,
+			now,
+			parts
+		}),
+		drawExpanded: (listed) => /* @__PURE__ */ h(ExpandedCall, {
+			...listed,
+			grid: measureExpanded(listed.call, grid, now),
+			now,
+			parts
+		}),
 		expanded,
-		grid,
-		layout: shownLayout,
-		now,
-		onReveal,
+		gap: 0,
+		hasCallersApart: false,
+		onOpen,
 		onToggle,
 		parts
 	})));
@@ -7252,71 +8116,15 @@ const FramedTimeline = ({ columns, parts, rows, ...rest }) => {
 		rows: rows - 2
 	}));
 };
-// src/reveal.ts
-const MAX_TRIES = 10;
-const PAUSE_MS = 50;
-const startedSchema = object({ agentId: string() });
-/**
-* Finds where the button of a call goes, given the conversation on screen. Claude Code
-* can show a subagent only as long as it lists it. That is until about half a minute
-* after it ends, or just until it ends when Claude waits for it.
-*
-* The start of a subagent can be in the conversation of another one. So while any
-* subagent is on screen, the call of one that is gone leads back first.
-*/
-const findDestination = async ($, { agent }, view) => {
-	if (agent === null) return "call";
-	if (agent.id === view.agentId) return "main";
-	if ((await $.agent.list()).some(({ id }) => id === agent.id)) return "subagent";
-	return view.agentId === void 0 ? "start" : "main";
-};
-const openConversation = async ($, agent) => await hasMoved($.ui.view(agent === null ? {} : { agentId: agent.id }));
-const scrollToCall = async ($, id, tries = MAX_TRIES) => {
-	const isShown = await hasMoved($.ui.scroll({
-		block: "center",
-		to: { requestId: id }
-	}));
-	if (isShown || tries === 1) return isShown;
-	await $.clock.sleep(PAUSE_MS);
-	return await scrollToCall($, id, tries - 1);
-};
-const findStarter = async ($, agentId) => {
-	const recorded = await read$1($, calls);
-	const agents = new Map(recorded.map(({ agent }) => [agent?.id, agent]));
-	return (await Promise.all([null, ...agents.values()].map(async (agent) => {
-		return (await readUses($, agent) ?? []).map(({ result, tool_use_id: id }) => ({
-			agent,
-			id,
-			startedId: startedSchema.safeParse(result).data?.agentId
-		}));
-	}))).flat().find(({ startedId }) => startedId === agentId);
-};
-const showCall = async ($, { agent, id }) => {
-	if (await openConversation($, agent) || agent === null) return await scrollToCall($, id);
-	const starter = await findStarter($, agent.id);
-	return starter !== void 0 && await showCall($, starter);
-};
-/**
-* Goes where the button of a call leads, or says that the call is gone. A conversation
-* that was just opened can take a moment until it has its calls, so this tries for half
-* a second. A subagent can start another one, so the call that started a subagent can be
-* in any conversation.
-*/
-const goToDestination = async ($, call, destination) => {
-	if (destination === "main") {
-		await openConversation($, null);
-		return;
-	}
-	if (!await showCall($, call)) $.ui.toast("The conversation no longer shows that call.");
-};
 // src/timeline.tsx
 /**
 * Draws the recorded calls in the pane, and answers what the person does there. It
 * reads the list and not the calls themselves, so it doesn't matter to it how they
 * are recorded.
 *
-* The apps draw a frame around the pane, and so does the terminal when the pane is
-* above the prompt. Beside the conversation it has none, so there it gets one here.
+* The apps have a layout of their own. They also draw a frame around the pane, as the
+* terminal does when the pane is above the prompt. Beside the conversation the terminal
+* draws none, so there the pane gets one here.
 *
 * While a call runs, each drawing plans the next one a second later, for its duration
 * and, when it is expanded, for its output. So that ends by itself when the pane
@@ -7329,8 +8137,7 @@ const drawTimeline = (on, { layout, place }) => {
 		requestId: PANE
 	}, async ($, e) => {
 		const running = await read$1($, flights);
-		const recorded = await read$1($, calls);
-		const listed = stopOrphans(recorded, (id) => findFlight(running, id) !== null);
+		const { all, shown } = await readCalls($);
 		if (running.length > 0 && !isRedrawPlanned) {
 			isRedrawPlanned = true;
 			$.clock.after(1e3, () => {
@@ -7339,37 +8146,38 @@ const drawTimeline = (on, { layout, place }) => {
 			});
 		}
 		const wantedId = await read$1($, openedId);
-		const opened = listed.find(({ id }) => id === wantedId);
+		const opened = shown.find(({ id }) => id === wantedId);
 		const { bodyColumns, placement, scroll, view } = e.props;
 		const expanded = opened === void 0 ? null : {
 			blocks: await explainCall($, opened, findFlight(running, opened.id)),
-			destination: await findDestination($, opened, view),
-			id: opened.id
+			id: opened.id,
+			otherConversation: await findConversation($, opened, {
+				surface: e.surface,
+				view
+			})
 		};
-		const Content = e.surface !== "terminal" || placement === "inline" ? Timeline : FramedTimeline;
+		const TerminalTimeline = placement === "inline" ? Timeline : FramedTimeline;
+		const Content = e.surface === "terminal" ? TerminalTimeline : AppTimeline;
 		return /* @__PURE__ */ h(Content, {
-			calls: listed,
+			all,
 			columns: bodyColumns,
 			expanded,
 			filter: await read$1($, filter),
 			layout,
 			now: await $.clock.now(),
 			onFilter: async (chosen) => {
-				await update($, filter, () => chosen);
-				await goToEnd($, place);
+				await chooseFilter($, place, chosen);
 			},
-			onReveal: async (call, destination) => {
-				await goToDestination($, call, destination);
+			onOpen: async (conversation) => {
+				await openConversation($, conversation);
 			},
 			onToggle: async ({ id }) => {
-				const nowOpen = await update($, openedId, (current) => current === id ? null : id);
-				await goToToggled($, place, {
-					id,
-					isExpanded: nowOpen === id
-				});
+				await toggleCall($, place, id);
 			},
 			parts: $.ui.resolve(e),
-			rows: scroll.bodyRows
+			rows: scroll.bodyRows,
+			shown,
+			surface: e.surface
 		});
 	});
 };

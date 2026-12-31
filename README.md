@@ -21,33 +21,31 @@ To update the mod, run `claude plugin update call-timeline@ewhanhan-call-timelin
 
 ## Use
 
-The timeline opens at Claude's first tool call, if Claude Code uses the [full screen](https://code.claude.com/docs/en/fullscreen) and the terminal is at least 144 columns wide. Anywhere else, run `/timeline` to open it. Once you close it, it stays closed for the rest of the session, or until you run `/timeline` again.
+The timeline opens at Claude's first tool call, if Claude Code uses the [full screen](https://code.claude.com/docs/en/fullscreen) and the terminal is wide enough. Claude Code decides how wide that is, and asks for less once you have opened the timeline yourself. Anywhere else, run `/timeline` to open it. Once you close it, it stays closed for the rest of the session, or until you run `/timeline` again.
 
-Click a call to see what it did, such as the diff of an edit or the output of a command. To use the keyboard, run `/timeline`, then press a key:
+Click a call to see what it did, such as the diff of an edit or the output of a command. In a terminal, you can also use the keyboard. Run `/timeline`, then press a key:
 
 - **Up** or **Down** goes to another call, or to the filter at the top.
 - **Enter** expands the call, or collapses it.
 - **Esc** goes back to the prompt box.
 - **Ctrl+X**, then **X** closes the timeline.
 
-Below a picture is a link that opens the file, except on Windows. Your terminal decides how to click it. In kitty and WezTerm, hold **Shift**. In Ghostty, hold **Cmd+Shift**, or **Ctrl+Shift** on Linux.
+Below a picture from a file is a link that opens the file, except on Windows. Your terminal decides how to click it. In kitty and WezTerm, hold **Shift**. In Ghostty, hold **Cmd+Shift**, or **Ctrl+Shift** on Linux.
 
 The timeline stays at the newest call. If you scroll up, go to an older call, or expand one, it stays there until you go back to the end.
 
-At the end of an expanded call, **Show in conversation** goes to the call in the conversation.
-
-When subagents work, a line such as `↳ Fix the cart total` says whose calls are below it. Their calls have **Open subagent** instead, which shows the subagent's own conversation. Until you go back with **Back to Claude**, what you write in the prompt box goes to that subagent. Claude Code can open a subagent only while it works and, if it works in the background, for about half a minute after. From then on, **Show where it started** goes to the call that started it. If another subagent started it and can still be opened, that one's conversation appears, and **Back to Claude** leads back from there too.
+When subagents work, a line such as `↳ Fix the cart total` says whose calls are below it. At the end of an expanded call of theirs, **Open subagent** shows the subagent's own conversation. Until you go back with **Back to Claude**, what you write in the prompt box goes to that subagent. Claude Code can open a subagent only while it works and, if it works in the background, for about half a minute after. VS Code can't open one from the timeline, so the button isn't there.
 
 To change these settings, run `/config`:
 
 - **Open by itself** is on at first. Turn it off to open the timeline only when you run `/timeline`.
-- **Layout** is `cards` at first. With `rows`, each call takes one line, so you see more calls at once. You can also run `/timeline rows` or `/timeline cards`.
+- **Layout** is `cards` at first. With `rows`, only an expanded call has an edge, so you see more calls at once. In VS Code, that's so with `cards` too. You can also run `/timeline rows` or `/timeline cards`.
 
 ## Cost and privacy
 
 The mod asks no model for anything, so it uses no tokens.
 
-The newest 200 calls are saved with the conversation on your computer, with their file paths, commands, and error lines. The mod sends nothing anywhere.
+The newest calls, at most 200, are saved with the conversation on your computer, with their file paths, commands, and error lines. The mod sends nothing anywhere.
 
 While the mod is on, a web fetch or a web search can't move to the background. The conversation also doesn't show the live output of tools that another mod provides.
 
@@ -57,7 +55,8 @@ While the mod is on, a web fetch or a web search can't move to the background. T
 - What an older call did, after Claude Code has [compacted](https://code.claude.com/docs/en/how-claude-code-works#when-context-fills-up) the conversation. The call stays in the list.
 - What a subagent did, in a session that you forked afterward. Its calls stay in the list.
 - The output of a command while several commands run. You see it when the command finishes.
-- Pictures, except PNG files in kitty, Ghostty, and iTerm2. iTerm2 draws them only when Claude Code uses the [full screen](https://code.claude.com/docs/en/fullscreen). For another terminal that draws pictures the way kitty does, set `CLAUDE_CODE_FORCE_TERMINAL_IMAGES=1`. Don't set it inside GNU screen, a tmux popup, or a tmux that is older than 3.3 or has `allow-passthrough` off.
+- Pictures, except PNG files in the desktop app, kitty, Ghostty, and iTerm2. iTerm2 draws them only when Claude Code uses the [full screen](https://code.claude.com/docs/en/fullscreen). For another terminal that draws pictures the way kitty does, set `CLAUDE_CODE_FORCE_TERMINAL_IMAGES=1`. Don't set it inside GNU screen, a tmux popup, or a tmux that is older than 3.3 or has `allow-passthrough` off.
+- A small picture that a command printed, once about ten more calls have come. In a terminal, only those of subagents are missing. When you resume the session, those of Claude's own calls are there again.
 - A large PNG file that Claude Code turned into a JPEG for Claude, when the file is over 2 MB or has changed since.
 
 ## Contribute

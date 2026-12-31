@@ -1,5 +1,7 @@
 # Call timeline
 
+> This mod has moved to [estack-plugins](https://github.com/ewhanhan/estack-plugins/tree/main/plugins/call-timeline). Install it from there. If you installed it from this repository, you still get updates, and don't have to change anything.
+
 A mod for [Claude Code](https://code.claude.com/docs/en/overview) that lists Claude's tool calls beside your conversation, while they happen.
 
 <picture>

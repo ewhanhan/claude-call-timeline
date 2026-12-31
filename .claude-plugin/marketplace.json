@@ -10,11 +10,11 @@
       "name": "call-timeline",
       "displayName": "Call timeline",
       "description": "A live pane of Claude's tool calls: what failed, what is slow, and what is running.",
-      "homepage": "https://github.com/ewhanhan/claude-call-timeline#readme",
+      "homepage": "https://github.com/ewhanhan/estack-plugins/tree/main/plugins/call-timeline#readme",
       "source": {
         "source": "url",
-        "url": "https://github.com/ewhanhan/claude-call-timeline.git",
-        "ref": "release"
+        "url": "https://github.com/ewhanhan/estack-plugins.git",
+        "ref": "release/call-timeline"
       }
     }
   ]
